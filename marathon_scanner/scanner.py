@@ -220,7 +220,9 @@ def main():
                   f" | часовой пояс: {cfg.get('timezone')}")
     notifier.info(f"  Telegram: {'включён' if notifier.tg.enabled else 'выключен'}")
     notifier.info("═" * 72)
-    if notifier.tg.enabled:
+    if notifier.tg.enabled and not (args.once or args.cycles):
+        # в однократных режимах (--once/--cycles: GitHub Actions, планировщики)
+        # сообщение о старте не шлём — процесс короткоживущий, был бы спам
         notifier.tg.send_info("🚀 Сканер фор Marathonbet (теннис) запущен.\n"
                               f"Интервал опроса: {interval} с.")
 

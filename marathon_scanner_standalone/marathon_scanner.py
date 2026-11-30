@@ -1487,7 +1487,7 @@ import gzip as _gzip
 
 FIXTURES_B64 = {
     "prematch_listing.html": (
-        "H4sIAPlODGsC/+y9e3Pcxpk3+j8/BZZ515SKHAzQuMuS9lDUxVYkWRYl2VY2rwqcATkjDQfcuVCmvKqSrWSTU3Zex052axNf"
+        "H4sIALbVDWsC/+y9e3Pcxpk3+j8/BZZ515SKHAzQuMuS9lDUxVYkWRYl2VY2rwqcATkjDQfcuVCmvKqSrWSTU3Zex052axNf"
         "kvh4a0/VOVuvbEuxLFlK1X4CzFc4n+Q8fQG6gcEQADnkDCk4sTkDNHr68sPT3c/vuRz/u9NvLF195/IZqdFbb52cOY7/SC23"
         "vXZittOfxRc8t35yRjrerXWaGz2pt7XhnZjtee/2qrfcTZdehXJStXr87362dHrx6uLPZqRmu9k77fZc6YT03mzv7uWOt9p8"
         "d/bY7LmLV+e12YXZZveU13I7/e7ssVW31fUWZv0Nr71Yr190O7e9XnfZ23A7bs9rbUUFbvnN9lK/49Zc/83Omba70vLq0c2u"
@@ -2195,7 +2195,7 @@ FIXTURES_B64 = {
         "59aiEGuxEt46uvR/AEgMkIEYVggA"
     ),
     "live_listing.html": (
-        "H4sIAPlODGsC/+y96XZcRZYw+t9PcUrVX9kuMlNnHoztblk2YMo2LssDmKa1UsojKe1UpjoHG0F7LQ9QRV9GA93FZyjAFLWq"
+        "H4sIALbVDWsC/+y96XZcRZYw+t9PcUrVX9kuMlNnHoztblk2YMo2LssDmKa1UsojKe1UpjoHG0F7LQ9QRV9GA93FZyjAFLWq"
         "77q3+pMHYXkSa/UTZL7CfZK7946IM8bJTMmSM22yKJAUESfGHTv2vPf+6uBrkyffOH5IWWguVvbv2Is/lEqxOr9vrN4awwK/"
         "WNq/Q9nbmK2Xl5pKc3nJ3zfW9N9ujp8rXiiyUminjI/v/dWbkwcnTk68uUMpV8vNg8VmUdmnvDvWfOd43Z8rvz22Z+zloydf"
         "MMZyY+XGAb9SrLcaY3vmipWGnxurLfnViVLpaLF+3m82pvylYr3Y9CvLQYNztXJ1slUvzhZrv68fqhZnKn4pqGz4lbnjrWrT"
@@ -2804,7 +2804,7 @@ FIXTURES_B64 = {
         "Hv4j/4Ncd1LXkX8CKs+5xtwVuMpdfP7lF/4/tyIqgBNCBAA="
     ),
     "event_page.html": (
-        "H4sIAPlODGsC/+y9e5Mcx3Un+v98ivbIawABdE++HxRB3wEwBEDhJcyAICFrO3qmG5gme7rH3T0AhzIjTGl97RvyvV479kZs"
+        "H4sIALbVDWsC/+y9e5Mcx3Un+v98ivbIawABdE++HxRB3wEwBEDhJcyAICFrO3qmG5gme7rH3T0AhzIjTGl97RvyvV479kZs"
         "KOzVyuGI/WPvjaBlcU2JEh3hTzD4CveT3JOZVZVZ3dWPmq6qmaEgSmJPVVZWVubJ88pzfuftP7j18ObOh4+2avvjg947a2+b"
         "f9V6rf6L6+vDo3VzodNqv7NWe3u0N+wejmvj48PO9fVx55Pxxketly13FdrVNjbe/oMf3Ly1ubP5g7Vat98d32qNW7XrtR+t"
         "jz99NOw8736y/tb67fs7V+n6tfXu6Ean1xoejdbfet7qjTrX1geHnf5mu32/Nfy4Mx5tdw5bw9a40ztOGnw06PZvHg1be63B"
@@ -3954,7 +3954,9 @@ def main():
                   f" | часовой пояс: {cfg.get('timezone')}")
     notifier.info(f"  Telegram: {'включён' if notifier.tg.enabled else 'выключен'}")
     notifier.info("═" * 72)
-    if notifier.tg.enabled:
+    if notifier.tg.enabled and not (args.once or args.cycles):
+        # в однократных режимах (--once/--cycles: GitHub Actions, планировщики)
+        # сообщение о старте не шлём — процесс короткоживущий, был бы спам
         notifier.tg.send_info("🚀 Сканер фор Marathonbet (теннис) запущен.\n"
                               f"Интервал опроса: {interval} с.")
 
