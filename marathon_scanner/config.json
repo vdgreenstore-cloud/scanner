@@ -1,0 +1,38 @@
+{
+  "prematch_url": "https://www.marathonbet.ru/su/betting/Tennis+-+2398?interval=ALL_TIME",
+  "live_url": "https://www.marathonbet.ru/su/live/22723",
+  "poll_interval_sec": 300,
+  "timezone": "Europe/Moscow",
+  "data_dir": "data",
+
+  "odds_move_threshold": 0.05,
+  "track_odds_moves": true,
+  "track_ladder_appear_gone": false,
+
+  "detail_scan": {
+    "enabled": true,
+    "max_per_cycle": 40,
+    "delay_sec": 1.2
+  },
+
+  "results_check_interval_sec": 600,
+  "results_give_up_after_hours": 48,
+  "keep_finished_days": 14,
+  "drop_missing_after_hours": 48,
+
+  "analysis": {
+    "min_samples": 3,
+    "similar_delta": true
+  },
+
+  "telegram": {
+    "enabled": false,
+    "bot_token": "СЮДА_ТОКЕН_БОТА",
+    "chat_id": "СЮДА_ВАШ_CHAT_ID"
+  },
+
+  "http_timeout_sec": 30,
+  "http_retries": 3,
+  "console_colors": true,
+  "resulttree_cache_sec": 600
+}

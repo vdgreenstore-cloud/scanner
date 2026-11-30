@@ -1,0 +1,180 @@
+# -*- coding: utf-8 -*-
+"""Хранение данных сканера фор Marathonbet.
+
+  data/
+    state.json                       — текущее состояние матчей (между циклами)
+    history.jsonl                    — машинная история изменений + результаты
+                                      (источник для анализатора)
+    изменения_фор/2026-11-29.txt    — дневной файл ИЗМЕНЕНИЙ ФОР (только форы)
+    результаты/2026-11-29.txt        — дневной файл РЕЗУЛЬТАТОВ матчей
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from datetime import datetime
+from typing import Dict, Any, Optional
+
+from model import Change, MatchState
+
+CHANGE_DIR = "изменения_фор"
+RESULT_DIR = "результаты"
+
+
+class Storage:
+    def __init__(self, data_dir: str, tz):
+        self.data_dir = data_dir
+        self.tz = tz
+        self.changes_dir = os.path.join(data_dir, CHANGE_DIR)
+        self.results_dir = os.path.join(data_dir, RESULT_DIR)
+        os.makedirs(self.changes_dir, exist_ok=True)
+        os.makedirs(self.results_dir, exist_ok=True)
+        self.history_path = os.path.join(data_dir, "history.jsonl")
+        self.state_path = os.path.join(data_dir, "state.json")
+
+    # ------------------------------------------------------------- время
+    def day_str(self, ts: int) -> str:
+        return datetime.fromtimestamp(ts, self.tz).strftime("%Y-%m-%d")
+
+    def time_str(self, ts: int) -> str:
+        return datetime.fromtimestamp(ts, self.tz).strftime("%H:%M:%S")
+
+    def day_ru(self, ts: int) -> str:
+        return datetime.fromtimestamp(ts, self.tz).strftime("%d.%m.%Y")
+
+    # ------------------------------------------------------- state.json
+    def load_state(self) -> Dict[int, MatchState]:
+        if not os.path.exists(self.state_path):
+            return {}
+        try:
+            with open(self.state_path, encoding="utf-8") as f:
+                raw = json.load(f)
+            return {int(k): MatchState.from_dict(v) for k, v in raw.items()}
+        except Exception as e:
+            backup = self.state_path + ".corrupt"
+            try:
+                os.replace(self.state_path, backup)
+            except OSError:
+                pass
+            print(f"[!] state.json повреждён ({e}); сохранена копия {backup}, "
+                  "начинаю с чистого состояния")
+            return {}
+
+    def save_state(self, matches: Dict[int, MatchState]):
+        payload = {str(k): v.to_dict() for k, v in matches.items()}
+        d = os.path.dirname(self.state_path) or "."
+        fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, self.state_path)
+
+    # ------------------------------------------------------ history.jsonl
+    def append_history(self, record: Dict[str, Any]):
+        with open(self.history_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def load_history(self) -> list:
+        if not os.path.exists(self.history_path):
+            return []
+        out = []
+        with open(self.history_path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    out.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+        return out
+
+    # --------------------------------------------- дневной TXT изменений
+    def _write_change_line(self, change: Change, hint_lines: list):
+        day = self.day_str(change.ts)
+        path = os.path.join(self.changes_dir, f"{day}.txt")
+        header_needed = not os.path.exists(path)
+        lines = []
+        if header_needed:
+            lines.append("=" * 78)
+            lines.append(f"  ИЗМЕНЕНИЯ ФОР — ТЕННИС (Marathonbet) — {self.day_ru(change.ts)}")
+            lines.append("=" * 78)
+        t = self.time_str(change.ts)
+        what_ru = {
+            "line": "СМЕНА ЛИНИИ",
+            "odds": "ДВИЖЕНИЕ КЭФА",
+            "ladder_odds": "ДВИЖЕНИЕ КЭФА (лестница)",
+            "ladder_new": "НОВАЯ ЛИНИЯ В ЛЕСТНИЦЕ",
+            "ladder_gone": "ЛИНИЯ УШЛА ИЗ ЛЕСТНИЦЫ",
+            "main_set": "СМЕНА ЛИНИИ (сеты)",
+        }.get(change.what, change.what)
+        ph_ru = {"prematch": "прематч", "live": "лайв"}.get(change.phase, change.phase)
+        start_ru = ""
+        if change.start_ts:
+            start_ru = datetime.fromtimestamp(change.start_ts, self.tz).strftime("%d.%m %H:%M")
+        old_p = f"{change.old_price:g}" if change.old_price is not None else "—"
+        new_p = f"{change.new_price:g}" if change.new_price is not None else "—"
+        old_l = f"{change.old_line:+g}" if change.old_line is not None else "—"
+        new_l = f"{change.new_line:+g}" if change.new_line is not None else "—"
+        vs = " — ".join(p.split(",")[0] for p in (change.players or ["?", "?"]))
+        lines.append("")
+        lines.append(f"[{t}] {what_ru} | ФОРА ({change.kind_ru.lower()}, "
+                     f"{ph_ru}{', основная' if change.main else ''})")
+        lines.append(f"  Матч: {vs}"
+                     + (f"  |  {change.tournament}" if change.tournament else ""))
+        ctx = []
+        if start_ru:
+            ctx.append(f"старт {start_ru} МСК")
+        if change.phase == "live" and change.live_score:
+            ctx.append(f"счёт {change.live_score}")
+        if ctx:
+            lines.append("  " + " | ".join(ctx))
+        if change.what in ("line", "main_set"):
+            lines.append(f"  Фора: {old_l} → {new_l}   (кэф {old_p} → {new_p})")
+        elif change.what == "odds":
+            lines.append(f"  Линия {old_l}: кэф {old_p} → {new_p}")
+        else:
+            side_ru = {1: "Ф1", 2: "Ф2", "": ""}.get(change.side, "")
+            lines.append(f"  Линия {old_l} {side_ru}: кэф {old_p} → {new_p}")
+        for h in hint_lines:
+            lines.append("  " + h)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+
+    def save_change(self, change: Change, hint_lines: Optional[list] = None):
+        """Записать изменение форы в дневной TXT и в машинную историю."""
+        self._write_change_line(change, hint_lines or [])
+        rec = change.to_dict()
+        rec["hint"] = " ".join(hint_lines) if hint_lines else ""
+        self.append_history(rec)
+
+    # --------------------------------------------- дневной TXT результатов
+    def save_result(self, st: MatchState, result: Dict[str, Any]) -> list:
+        """Записать результат матча в дневной TXT + историю. Возвращает строки."""
+        ts = result.get("resolved_ts") or int(__import__("time").time())
+        day = self.day_str(ts)
+        path = os.path.join(self.results_dir, f"{day}.txt")
+        header_needed = not os.path.exists(path)
+        lines = []
+        if header_needed:
+            lines.append("=" * 78)
+            lines.append(f"  РЕЗУЛЬТАТЫ МАТЧЕЙ — ТЕННИС (Marathonbet) — {self.day_ru(ts)}")
+            lines.append("=" * 78)
+        vs = " — ".join(p.split(",")[0] for p in (st.players or ["?", "?"]))
+        lines.append("")
+        lines.append(f"[{self.time_str(ts)}] МАТЧ ОКОНЧЕН: {vs}"
+                     + (f"  |  {st.tournament}" if st.tournament else ""))
+        lines.append(f"  Счёт: {result.get('score', '?')}")
+        # покрытие финальных фор
+        for line_info in result.get("cover", []):
+            lines.append("  " + line_info)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        self.append_history({
+            "type": "result", "ts": ts, "tree_id": st.tree_id,
+            "players": st.players, "tournament": st.tournament,
+            "score": result.get("score", ""),
+            "sets": result.get("sets"), "games": result.get("games"),
+            "winner": result.get("winner"),
+        })
+        return lines

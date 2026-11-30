@@ -1,0 +1,19 @@
+[Unit]
+Description=Marathonbet tennis handicap scanner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# при установке скрипт install.sh подставит реальные пути и пользователя
+User=scanner
+WorkingDirectory=/opt/marathon-scanner
+ExecStart=/usr/bin/python3 /opt/marathon-scanner/scanner.py --config /opt/marathon-scanner/config.json
+Restart=always
+RestartSec=30
+# лог — в journald: journalctl -u marathon-scanner -f
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
