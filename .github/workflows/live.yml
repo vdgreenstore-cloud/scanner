@@ -1,0 +1,103 @@
+name: live
+
+# ============================================================================
+#  ЛАЙВ-СКАНЕР: цикл каждые ~30 СЕКУНД, почти непрерывно.
+#  Расписание GitHub Actions не бывает чаще одного раза в 5 минут, поэтому
+#  один запуск = СЕРИЯ коротких лайв-циклов (~5 минут, 10 циклов по ~30 с),
+#  новая серия стартует каждые 5 минут. Пауза между сериями — только запуск
+#  раннера (~30–40 с), т.е. линия опрашивается каждые ~30 секунд почти
+#  круглосуточно. Каждые 5 циклов данные коммитятся в ветку data (каталог
+#  data/лайв/), следующая серия продолжает с сохранённого состояния.
+#  Конфиг — marathon_scanner/config_live.json (в основной ветке).
+# ============================================================================
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"    # запуск серии лайв-циклов каждые 5 минут (UTC)
+  workflow_dispatch:          # ручной запуск: Actions → live → Run workflow
+    inputs:
+      cycles:
+        description: "сколько лайв-циклов сделать в этом запуске (по умолчанию 10 ≈ 5 минут)"
+        required: false
+        default: "10"
+
+concurrency:
+  group: live-cycle
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # разрешение пушить данные в ветку data
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 29   # запас для ручного запуска с большим числом циклов
+    steps:
+      - name: Забрать код и данные (ветка data)
+        uses: actions/checkout@v4
+        with:
+          ref: data
+          fetch-depth: 0     # полная история — нужен merge из main
+
+      - name: Влить свежий код из main
+        run: |
+          git config user.name "scanner-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git merge --no-edit origin/main || {
+            git merge --abort 2>/dev/null || true
+            echo "::warning::не удалось влить main — работаю на прежнем коде"
+          }
+
+      - name: Офлайн-проверка (28 тестов, только при ручном запуске)
+        if: github.event_name == 'workflow_dispatch'
+        run: python3 marathon_scanner_standalone/marathon_scanner.py --selftest | tail -3
+
+      - name: Серия лайв-циклов (каждые ~30 секунд)
+        env:
+          CYCLES: ${{ github.event.inputs.cycles || '10' }}
+        run: |
+          set -o pipefail
+          case "$CYCLES" in ''|*[!0-9]*) CYCLES=10;; esac
+          [ "$CYCLES" -gt 55 ] && CYCLES=55
+
+          SCAN="$GITHUB_WORKSPACE/marathon_scanner_standalone/marathon_scanner.py"
+          CONF="$GITHUB_WORKSPACE/marathon_scanner/config_live.json"
+
+          save_data() {
+            cd "$GITHUB_WORKSPACE"
+            git add -A data/ 2>/dev/null || true
+            if ! git diff --cached --quiet; then
+              git commit -m "лайв: $(date -u '+%Y-%m-%d %H:%M') UTC"
+            fi
+            git push origin HEAD:data || {
+              git pull --rebase origin data && git push origin HEAD:data
+            }
+          }
+
+          cd marathon_scanner_standalone
+          ok=0; bad=0; empty=0
+          for i in $(seq 1 "$CYCLES"); do
+            t0=$(date +%s)
+            if python3 "$SCAN" --config "$CONF" --cycles 1 2>&1 | tee cycle.log; then
+              ok=$((ok+1))
+            else
+              bad=$((bad+1))
+            fi
+            if grep -qE "лайв: +0 матчей|лайв недоступен" cycle.log; then
+              empty=$((empty+1))
+            fi
+            # выдерживаем период ~30 секунд от начала цикла до начала следующего
+            t1=$(date +%s); d=$((t1 - t0)); [ "$d" -lt 0 ] && d=0
+            if [ "$d" -lt 30 ]; then sleep $((30 - d)); fi
+            # каждые 5 циклов (~2,5 минуты) — сохраняем состояние
+            if [ $((i % 5)) -eq 0 ]; then
+              save_data || true
+              cd marathon_scanner_standalone
+            fi
+          done
+          save_data || true
+          echo "лайв-циклы: успешных $ok, с ошибками $bad, с пустой линией $empty"
+          if [ "$empty" -ge "$CYCLES" ]; then
+            echo "::warning::лайв-линия marathonbet.ru не отдала матчей ни в одном цикле"
+          fi

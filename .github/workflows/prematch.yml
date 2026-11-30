@@ -1,0 +1,67 @@
+name: prematch
+
+# ============================================================================
+#  ПРЕМАТЧ-СКАНЕР: один цикл каждые 30 минут.
+#  Данные — в ветке data, каталог data/прематч/ (свои дневные файлы
+#  и СВОИ подсказки по накопленной истории).
+#  Конфиг — marathon_scanner/config_prematch.json (в основной ветке).
+# ============================================================================
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"   # каждые 30 минут (время UTC)
+  workflow_dispatch:          # ручной запуск: Actions → prematch → Run workflow
+
+concurrency:
+  group: prematch-cycle
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # разрешение пушить данные в ветку data
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Забрать код и данные (ветка data)
+        uses: actions/checkout@v4
+        with:
+          ref: data
+          fetch-depth: 0     # полная история — нужен merge из main
+
+      - name: Влить свежий код из main
+        run: |
+          git config user.name "scanner-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git merge --no-edit origin/main || {
+            git merge --abort 2>/dev/null || true
+            echo "::warning::не удалось влить main — работаю на прежнем коде"
+          }
+
+      - name: Офлайн-проверка (28 тестов, только при ручном запуске)
+        if: github.event_name == 'workflow_dispatch'
+        run: python3 marathon_scanner_standalone/marathon_scanner.py --selftest | tail -3
+
+      - name: Цикл сканирования (прематч)
+        run: |
+          cd marathon_scanner_standalone
+          set -o pipefail
+          python3 marathon_scanner.py \
+            --config ../marathon_scanner/config_prematch.json \
+            --cycles 1 2>&1 | tee cycle.log
+          if grep -qE "прематч: 0 матчей|прематч недоступен" cycle.log; then
+            echo "::warning::прематч-линия marathonbet.ru не отдала матчей"
+          fi
+
+      - name: Сохранить данные в ветку data
+        if: always()
+        run: |
+          git add -A data/ 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git commit -m "прематч: $(date -u '+%Y-%m-%d %H:%M') UTC"
+          fi
+          git push origin HEAD:data || {
+            git pull --rebase origin data && git push origin HEAD:data
+          }
