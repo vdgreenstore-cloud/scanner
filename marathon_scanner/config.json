@@ -4,6 +4,7 @@
   "poll_interval_sec": 300,
   "timezone": "Europe/Moscow",
   "data_dir": "data",
+  "track": "both",
 
   "odds_move_threshold": 0.05,
   "track_odds_moves": true,

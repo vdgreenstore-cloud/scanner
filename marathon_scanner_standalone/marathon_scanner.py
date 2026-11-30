@@ -10,7 +10,7 @@
 Нужен только Python 3.9+ — внешних пакетов НЕТ, pip install не требуется.
 
 КОМАНДЫ:
-    python3 marathon_scanner.py --selftest           офлайн-проверка (26 тестов)
+    python3 marathon_scanner.py --selftest           офлайн-проверка (28 тестов)
     python3 marathon_scanner.py --once               один цикл сканирования
     python3 marathon_scanner.py                       вечный цикл (Ctrl+C — стоп)
     python3 marathon_scanner.py --status              сводка по состоянию
@@ -1117,6 +1117,21 @@ class Analyzer:
 
 CHANGE_DIR = "изменения_фор"
 RESULT_DIR = "результаты"
+COLLAPSE_FILE = "collapse.json"   # реестр последних записей (для схлопывания ×N)
+
+WHAT_RU = {
+    "line": "СМЕНА ЛИНИИ",
+    "odds": "ДВИЖЕНИЕ КЭФА",
+    "ladder_odds": "ДВИЖЕНИЕ КЭФА (лестница)",
+    "ladder_new": "НОВАЯ ЛИНИЯ В ЛЕСТНИЦЕ",
+    "ladder_gone": "ЛИНИЯ УШЛА ИЗ ЛЕСТНИЦЫ",
+    "main_set": "СМЕНА ЛИНИИ (сеты)",
+}
+
+
+def _g(v) -> str:
+    """Число в короткой строковой форме (для ключей и вывода)."""
+    return "—" if v is None else f"{v:g}"
 
 
 class Storage:
@@ -1129,6 +1144,35 @@ class Storage:
         os.makedirs(self.results_dir, exist_ok=True)
         self.history_path = os.path.join(data_dir, "history.jsonl")
         self.state_path = os.path.join(data_dir, "state.json")
+        self.collapse_path = os.path.join(data_dir, COLLAPSE_FILE)
+        self._collapse = self._load_collapse()
+
+    # ---------------------------------------------------- схлопывание ×N
+    def _load_collapse(self) -> dict:
+        try:
+            with open(self.collapse_path, encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_collapse(self):
+        d = os.path.dirname(self.collapse_path) or "."
+        fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(self._collapse, f, ensure_ascii=False)
+        os.replace(tmp, self.collapse_path)
+
+    @staticmethod
+    def _collapse_key(change: Change) -> str:
+        """Ключ «того же самого» изменения: матч + рынок + те же значения."""
+        return "|".join([
+            str(change.tree_id or ""), change.what or "", change.kind or "",
+            str(change.phase or ""), str(change.side or ""),
+            "1" if change.main else "0",
+            _g(change.old_line), _g(change.new_line),
+            _g(change.old_price), _g(change.new_price),
+        ])
 
     # ------------------------------------------------------------- время
     def day_str(self, ts: int) -> str:
@@ -1197,14 +1241,7 @@ class Storage:
             lines.append(f"  ИЗМЕНЕНИЯ ФОР — ТЕННИС (Marathonbet) — {self.day_ru(change.ts)}")
             lines.append("=" * 78)
         t = self.time_str(change.ts)
-        what_ru = {
-            "line": "СМЕНА ЛИНИИ",
-            "odds": "ДВИЖЕНИЕ КЭФА",
-            "ladder_odds": "ДВИЖЕНИЕ КЭФА (лестница)",
-            "ladder_new": "НОВАЯ ЛИНИЯ В ЛЕСТНИЦЕ",
-            "ladder_gone": "ЛИНИЯ УШЛА ИЗ ЛЕСТНИЦЫ",
-            "main_set": "СМЕНА ЛИНИИ (сеты)",
-        }.get(change.what, change.what)
+        what_ru = WHAT_RU.get(change.what, change.what)
         ph_ru = {"prematch": "прематч", "live": "лайв"}.get(change.phase, change.phase)
         start_ru = ""
         if change.start_ts:
@@ -1238,9 +1275,44 @@ class Storage:
         with open(path, "a", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
 
+    def _write_collapse_line(self, change: Change, count: int):
+        """Компактная строка: то же самое изменение уже записано — схлопываем."""
+        day = self.day_str(change.ts)
+        path = os.path.join(self.changes_dir, f"{day}.txt")
+        t = self.time_str(change.ts)
+        what_ru = WHAT_RU.get(change.what, change.what)
+        ph_ru = {"prematch": "прематч", "live": "лайв"}.get(change.phase, change.phase)
+        vs = " — ".join(p.split(",")[0] for p in (change.players or ["?", "?"]))
+        old_l = f"{change.old_line:+g}" if change.old_line is not None else "—"
+        new_l = f"{change.new_line:+g}" if change.new_line is not None else "—"
+        old_p, new_p = _g(change.old_price), _g(change.new_price)
+        line_desc = f"{old_l} → {new_l}" if old_l != new_l else old_l
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"[{t}] ↑ то же изменение (×{count}): {what_ru} | {vs} | "
+                    f"ФОРА ({change.kind_ru.lower()}, {ph_ru}): {line_desc} "
+                    f"(кэф {old_p} → {new_p})\n")
+
     def save_change(self, change: Change, hint_lines: Optional[list] = None):
-        """Записать изменение форы в дневной TXT и в машинную историю."""
-        self._write_change_line(change, hint_lines or [])
+        """Записать изменение форы в дневной TXT и в машинную историю.
+
+        Если точно такое же изменение (матч + рынок + те же значения) уже
+        записано в этот день — вместо повторного блока пишется компактная
+        строка «↑ то же изменение (×N)».
+        """
+        hint_lines = hint_lines or []
+        key = self._collapse_key(change)
+        day = self.day_str(change.ts)
+        entry = self._collapse.get(key)
+        if entry and entry.get("day") == day:
+            entry["count"] = int(entry.get("count", 1)) + 1
+            self._write_collapse_line(change, entry["count"])
+        else:
+            # новое на сегодня изменение — чистим реестр от прошлых дней
+            self._collapse = {k: v for k, v in self._collapse.items()
+                              if v.get("day") == day}
+            self._collapse[key] = {"day": day, "count": 1}
+            self._write_change_line(change, hint_lines)
+        self._save_collapse()
         rec = change.to_dict()
         rec["hint"] = " ".join(hint_lines) if hint_lines else ""
         self.append_history(rec)
@@ -1487,7 +1559,7 @@ import gzip as _gzip
 
 FIXTURES_B64 = {
     "prematch_listing.html": (
-        "H4sIALbVDWsC/+y9e3Pcxpk3+j8/BZZ515SKHAzQuMuS9lDUxVYkWRYl2VY2rwqcATkjDQfcuVCmvKqSrWSTU3Zex052axNf"
+        "H4sIAJPbDWsC/+y9e3Pcxpk3+j8/BZZ515SKHAzQuMuS9lDUxVYkWRYl2VY2rwqcATkjDQfcuVCmvKqSrWSTU3Zex052axNf"
         "kvh4a0/VOVuvbEuxLFlK1X4CzFc4n+Q8fQG6gcEQADnkDCk4sTkDNHr68sPT3c/vuRz/u9NvLF195/IZqdFbb52cOY7/SC23"
         "vXZittOfxRc8t35yRjrerXWaGz2pt7XhnZjtee/2qrfcTZdehXJStXr87362dHrx6uLPZqRmu9k77fZc6YT03mzv7uWOt9p8"
         "d/bY7LmLV+e12YXZZveU13I7/e7ssVW31fUWZv0Nr71Yr190O7e9XnfZ23A7bs9rbUUFbvnN9lK/49Zc/83Omba70vLq0c2u"
@@ -2195,7 +2267,7 @@ FIXTURES_B64 = {
         "59aiEGuxEt46uvR/AEgMkIEYVggA"
     ),
     "live_listing.html": (
-        "H4sIALbVDWsC/+y96XZcRZYw+t9PcUrVX9kuMlNnHoztblk2YMo2LssDmKa1UsojKe1UpjoHG0F7LQ9QRV9GA93FZyjAFLWq"
+        "H4sIAJPbDWsC/+y96XZcRZYw+t9PcUrVX9kuMlNnHoztblk2YMo2LssDmKa1UsojKe1UpjoHG0F7LQ9QRV9GA93FZyjAFLWq"
         "77q3+pMHYXkSa/UTZL7CfZK7946IM8bJTMmSM22yKJAUESfGHTv2vPf+6uBrkyffOH5IWWguVvbv2Is/lEqxOr9vrN4awwK/"
         "WNq/Q9nbmK2Xl5pKc3nJ3zfW9N9ujp8rXiiyUminjI/v/dWbkwcnTk68uUMpV8vNg8VmUdmnvDvWfOd43Z8rvz22Z+zloydf"
         "MMZyY+XGAb9SrLcaY3vmipWGnxurLfnViVLpaLF+3m82pvylYr3Y9CvLQYNztXJ1slUvzhZrv68fqhZnKn4pqGz4lbnjrWrT"
@@ -2804,7 +2876,7 @@ FIXTURES_B64 = {
         "Hv4j/4Ncd1LXkX8CKs+5xtwVuMpdfP7lF/4/tyIqgBNCBAA="
     ),
     "event_page.html": (
-        "H4sIALbVDWsC/+y9e5Mcx3Un+v98ivbIawABdE++HxRB3wEwBEDhJcyAICFrO3qmG5gme7rH3T0AhzIjTGl97RvyvV479kZs"
+        "H4sIAJPbDWsC/+y9e5Mcx3Un+v98ivbIawABdE++HxRB3wEwBEDhJcyAICFrO3qmG5gme7rH3T0AhzIjTGl97RvyvV479kZs"
         "KOzVyuGI/WPvjaBlcU2JEh3hTzD4CveT3JOZVZVZ3dWPmq6qmaEgSmJPVVZWVubJ88pzfuftP7j18ObOh4+2avvjg947a2+b"
         "f9V6rf6L6+vDo3VzodNqv7NWe3u0N+wejmvj48PO9fVx55Pxxketly13FdrVNjbe/oMf3Ly1ubP5g7Vat98d32qNW7XrtR+t"
         "jz99NOw8736y/tb67fs7V+n6tfXu6Ean1xoejdbfet7qjTrX1geHnf5mu32/Nfy4Mx5tdw5bw9a40ztOGnw06PZvHg1be63B"
@@ -3439,6 +3511,28 @@ def run_selftest() -> int:
     check("TXT: содержит смену линии",
           "СМЕНА ЛИНИИ" in content and "→" in content, content[:80].replace("\n", " "))
 
+    # --- 4б. схлопывание одинаковых изменений (×N)
+    # то же самое изменение ещё дважды: в дневном файле не должно появиться
+    # новых блоков — только компактные строки «↑ то же изменение (×2/×3)»
+    first = line_changes[0]
+    for extra in (60, 120):
+        rep = Change(
+            ts=now_ts() + extra, tree_id=first.tree_id, event_id=first.event_id,
+            players=first.players, tournament=first.tournament,
+            kind=first.kind, what=first.what, phase=first.phase,
+            main=first.main, side=first.side,
+            old_line=first.old_line, new_line=first.new_line,
+            old_price=first.old_price, new_price=first.new_price,
+            start_ts=None)
+        storage.save_change(rep, [])
+    content = open(changes_txt, encoding="utf-8").read()
+    check("схлопывание: повторы ×2 и ×3 записаны компактно",
+          "×2" in content and "×3" in content,
+          "компактные строки есть")
+    check("схлопывание: дублей полного блока нет",
+          content.count("Матч:") == 1 and content.count("↑ то же изменение") == 2,
+          f"полных блоков: {content.count('Матч:')}, компактных: {content.count('↑ то же изменение')}")
+
     # --- 5. анализатор: сеем историю с результатами
     # похожее движение в прошлом: та же пара линий у другого матча, фора покрыта
     for i in range(5):
@@ -3530,6 +3624,8 @@ DEFAULT_CONFIG = {
     "poll_interval_sec": 300,
     "timezone": "Europe/Moscow",
     "data_dir": "data",
+    # что отслеживать: both (прематч + лайв) | prematch | live
+    "track": "both",
     "odds_move_threshold": 0.05,
     "track_odds_moves": True,
     "track_ladder_appear_gone": False,
@@ -3600,16 +3696,21 @@ def run_cycle(cfg, storage, analyzer, notifier, tracker, client, tz) -> dict:
 
     pre = {}
     live = {}
-    try:
-        pre = client.fetch_prematch()
-        notifier.info(f"  прематч: {len(pre)} матчей")
-    except Exception as e:
-        notifier.warn(f"  ! прематч недоступен: {e}")
-    try:
-        live = client.fetch_live()
-        notifier.info(f"  лайв:    {len(live)} матчей")
-    except Exception as e:
-        notifier.warn(f"  ! лайв недоступен: {e}")
+    track = str(cfg.get("track", "both")).strip().lower()
+    if track not in ("prematch", "live", "both"):
+        track = "both"
+    if track != "live":
+        try:
+            pre = client.fetch_prematch()
+            notifier.info(f"  прематч: {len(pre)} матчей")
+        except Exception as e:
+            notifier.warn(f"  ! прематч недоступен: {e}")
+    if track != "prematch":
+        try:
+            live = client.fetch_live()
+            notifier.info(f"  лайв:    {len(live)} матчей")
+        except Exception as e:
+            notifier.warn(f"  ! лайв недоступен: {e}")
 
     changes = tracker.process_listings(pre, live)
     tracker.commit_changes(changes)
@@ -3950,6 +4051,9 @@ def main():
     notifier.info("  АВТОНОМНЫЙ СКАНЕР ФОР MARATHONBET — ТЕННИС — запуск")
     notifier.info(f"  прематч: {cfg.get('prematch_url')}")
     notifier.info(f"  лайв:    {cfg.get('live_url')}")
+    track_ru = {"prematch": "только прематч", "live": "только лайв"}.get(
+        str(cfg.get("track", "both")).strip().lower(), "прематч + лайв")
+    notifier.info(f"  учёт:    {track_ru}")
     notifier.info(f"  интервал: {interval} с | данные: {cfg.get('data_dir')}"
                   f" | часовой пояс: {cfg.get('timezone')}")
     notifier.info(f"  Telegram: {'включён' if notifier.tg.enabled else 'выключен'}")

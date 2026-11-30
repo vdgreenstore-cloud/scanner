@@ -5,8 +5,9 @@
 > установкой службы (`sudo python3 marathon_scanner.py --setup`). Этот каталог —
 > многофайловый «исходник», логика та же.
 >
-> **Запуск без сервера**: репозиторий настроен на GitHub Actions — цикл сканирования
-> каждые 5 минут, данные в ветке `data`, Telegram из секретов. Подробно — в корневом README.
+> **Запуск без сервера**: два workflow на GitHub Actions — прематч каждые 30 минут
+> (`data/прематч/`) и лайв каждые ~30 секунд (`data/лайв/`), данные в ветке `data`.
+> Настройки — `config_prematch.json` / `config_live.json`. Подробно — в корневом README.
 
 Следит за изменениями **фор** (геймы и сеты) на
 [странице тенниса Marathonbet](https://www.marathonbet.ru/su/betting/Tennis+-+2398?interval=ALL_TIME)

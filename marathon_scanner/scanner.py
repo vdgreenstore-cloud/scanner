@@ -36,6 +36,8 @@ DEFAULT_CONFIG = {
     "poll_interval_sec": 300,
     "timezone": "Europe/Moscow",
     "data_dir": "data",
+    # что отслеживать: both (прематч + лайв) | prematch | live
+    "track": "both",
     "odds_move_threshold": 0.05,
     "track_odds_moves": True,
     "track_ladder_appear_gone": False,
@@ -106,16 +108,21 @@ def run_cycle(cfg, storage, analyzer, notifier, tracker, client, tz) -> dict:
 
     pre = {}
     live = {}
-    try:
-        pre = client.fetch_prematch()
-        notifier.info(f"  прематч: {len(pre)} матчей")
-    except Exception as e:
-        notifier.warn(f"  ! прематч недоступен: {e}")
-    try:
-        live = client.fetch_live()
-        notifier.info(f"  лайв:    {len(live)} матчей")
-    except Exception as e:
-        notifier.warn(f"  ! лайв недоступен: {e}")
+    track = str(cfg.get("track", "both")).strip().lower()
+    if track not in ("prematch", "live", "both"):
+        track = "both"
+    if track != "live":
+        try:
+            pre = client.fetch_prematch()
+            notifier.info(f"  прематч: {len(pre)} матчей")
+        except Exception as e:
+            notifier.warn(f"  ! прематч недоступен: {e}")
+    if track != "prematch":
+        try:
+            live = client.fetch_live()
+            notifier.info(f"  лайв:    {len(live)} матчей")
+        except Exception as e:
+            notifier.warn(f"  ! лайв недоступен: {e}")
 
     changes = tracker.process_listings(pre, live)
     tracker.commit_changes(changes)
@@ -216,6 +223,9 @@ def main():
     notifier.info("  СКАНЕР ФОР MARATHONBET — ТЕННИС — запуск")
     notifier.info(f"  прематч: {cfg.get('prematch_url')}")
     notifier.info(f"  лайв:    {cfg.get('live_url')}")
+    track_ru = {"prematch": "только прематч", "live": "только лайв"}.get(
+        str(cfg.get("track", "both")).strip().lower(), "прематч + лайв")
+    notifier.info(f"  учёт:    {track_ru}")
     notifier.info(f"  интервал: {interval} с | данные: {os.path.abspath(cfg.get('data_dir', 'data'))}"
                   f" | часовой пояс: {cfg.get('timezone')}")
     notifier.info(f"  Telegram: {'включён' if notifier.tg.enabled else 'выключен'}")

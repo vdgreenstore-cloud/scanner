@@ -131,6 +131,28 @@ def main() -> int:
     check("TXT: содержит смену линии",
           "СМЕНА ЛИНИИ" in content and "→" in content, content[:80].replace("\n", " "))
 
+    # --- 4б. схлопывание одинаковых изменений (×N)
+    # то же самое изменение ещё дважды: в дневном файле не должно появиться
+    # новых блоков — только компактные строки «↑ то же изменение (×2/×3)»
+    first = line_changes[0]
+    for extra in (60, 120):
+        rep = Change(
+            ts=now_ts() + extra, tree_id=first.tree_id, event_id=first.event_id,
+            players=first.players, tournament=first.tournament,
+            kind=first.kind, what=first.what, phase=first.phase,
+            main=first.main, side=first.side,
+            old_line=first.old_line, new_line=first.new_line,
+            old_price=first.old_price, new_price=first.new_price,
+            start_ts=None)
+        storage.save_change(rep, [])
+    content = open(changes_txt, encoding="utf-8").read()
+    check("схлопывание: повторы ×2 и ×3 записаны компактно",
+          "×2" in content and "×3" in content,
+          "компактные строки есть")
+    check("схлопывание: дублей полного блока нет",
+          content.count("Матч:") == 1 and content.count("↑ то же изменение") == 2,
+          f"полных блоков: {content.count('Матч:')}, компактных: {content.count('↑ то же изменение')}")
+
     # --- 5. анализатор: сеем историю с результатами
     # похожее движение в прошлом: та же пара линий у другого матча, фора покрыта
     for i in range(5):
