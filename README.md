@@ -97,7 +97,7 @@ data/
 git clone https://github.com/vdgreenstore-cloud/scanner.git
 cd scanner
 
-python3 marathon_scanner_standalone/marathon_scanner.py --selftest          # 32 теста
+python3 marathon_scanner_standalone/marathon_scanner.py --selftest          # 36 тестов
 # прематч-режим (цикл каждые 30 минут):
 python3 marathon_scanner_standalone/marathon_scanner.py --config marathon_scanner/config_prematch.json
 # лайв-режим (цикл каждые 30 секунд):
