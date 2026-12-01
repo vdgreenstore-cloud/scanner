@@ -7,6 +7,9 @@
                                       (источник для анализатора)
     изменения_фор/2026-11-29.txt    — дневной файл ИЗМЕНЕНИЙ ФОР (только форы)
     результаты/2026-11-29.txt        — дневной файл РЕЗУЛЬТАТОВ матчей
+    анализ/2026-11-29.txt            — дневной файл ИТОГОВОГО АНАЛИЗА:
+                                      результат матча + исход каждого
+                                      движения форы (какая фора выиграла)
 """
 from __future__ import annotations
 
@@ -20,6 +23,7 @@ from model import Change, MatchState
 
 CHANGE_DIR = "изменения_фор"
 RESULT_DIR = "результаты"
+ANALYSIS_DIR = "анализ"              # итоговый анализ по каждому матчу
 COLLAPSE_FILE = "collapse.json"   # реестр последних записей (для схлопывания ×N)
 
 WHAT_RU = {
@@ -43,8 +47,10 @@ class Storage:
         self.tz = tz
         self.changes_dir = os.path.join(data_dir, CHANGE_DIR)
         self.results_dir = os.path.join(data_dir, RESULT_DIR)
+        self.analysis_dir = os.path.join(data_dir, ANALYSIS_DIR)
         os.makedirs(self.changes_dir, exist_ok=True)
         os.makedirs(self.results_dir, exist_ok=True)
+        os.makedirs(self.analysis_dir, exist_ok=True)
         self.history_path = os.path.join(data_dir, "history.jsonl")
         self.state_path = os.path.join(data_dir, "state.json")
         self.collapse_path = os.path.join(data_dir, COLLAPSE_FILE)
@@ -250,3 +256,38 @@ class Storage:
             "winner": result.get("winner"),
         })
         return lines
+
+    # --------------------------------------------- дневной TXT итогового анализа
+    def save_analysis(self, st: MatchState, result: Dict[str, Any],
+                      move_lines: Optional[list] = None) -> None:
+        """Сохранить ИТОГОВЫЙ АНАЛИЗ по матчу в дневной TXT «анализ/».
+
+        Итоговый результат матча (счёт, победитель, покрытие фор) +
+        исход каждого зафиксированного движения форы этого матча
+        (какая фора в итоге выиграла — ПОКРЫТА / НЕ ПОКРЫТА / ВОЗВРАТ).
+        """
+        ts = result.get("resolved_ts") or int(__import__("time").time())
+        day = self.day_str(ts)
+        path = os.path.join(self.analysis_dir, f"{day}.txt")
+        header_needed = not os.path.exists(path)
+        lines = []
+        if header_needed:
+            lines.append("=" * 78)
+            lines.append(f"  ИТОГОВЫЙ АНАЛИЗ МАТЧЕЙ — ТЕННИС (Marathonbet) — {self.day_ru(ts)}")
+            lines.append("=" * 78)
+        vs = " — ".join(p.split(",")[0] for p in (st.players or ["?", "?"]))
+        lines.append("")
+        lines.append(f"[{self.time_str(ts)}] ИТОГ ПО МАТЧУ: {vs}"
+                     + (f"  |  {st.tournament}" if st.tournament else ""))
+        lines.append(f"  Результат: {result.get('score', '?')}")
+        # кто выиграл и какие форы покрыл финальный счёт
+        for line_info in result.get("cover", []):
+            lines.append("  " + line_info)
+        # исход каждого движения форы, зафиксированного в матче
+        if move_lines:
+            for ml in move_lines:
+                lines.append("  " + ml.strip())
+        else:
+            lines.append("  Движений форы за матч не зафиксировано")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")

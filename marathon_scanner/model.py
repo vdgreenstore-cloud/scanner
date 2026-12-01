@@ -122,6 +122,10 @@ class Change:
     old_price: Optional[float] = None
     new_price: Optional[float] = None
     side: str = ""       # "" | 1 | 2 (для лестницы: чья сторона)
+    # зеркальная сторона (Ф2) для смены основной линии — нужна для
+    # конкретной подсказки «какая фора/кэф/игрок выиграет»
+    f2_line: Optional[float] = None
+    f2_price: Optional[float] = None
     start_ts: Optional[int] = None
     live_score: str = ""
     event_id: int = 0
@@ -141,6 +145,7 @@ class Change:
             "main": self.main,
             "old_line": self.old_line, "new_line": self.new_line,
             "old_price": self.old_price, "new_price": self.new_price,
-            "side": self.side, "start_ts": self.start_ts,
+            "side": self.side, "f2_line": self.f2_line, "f2_price": self.f2_price,
+            "start_ts": self.start_ts,
             "live_score": self.live_score,
         }
