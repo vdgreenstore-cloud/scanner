@@ -12,7 +12,7 @@
 Нужен только Python 3.9+ — внешних пакетов НЕТ, pip install не требуется.
 
 КОМАНДЫ:
-    python3 marathon_scanner.py --selftest           офлайн-проверка (32 теста)
+    python3 marathon_scanner.py --selftest           офлайн-проверка (36 тестов)
     python3 marathon_scanner.py --once               один цикл сканирования
     python3 marathon_scanner.py                       вечный цикл (Ctrl+C — стоп)
     python3 marathon_scanner.py --status              сводка по состоянию
@@ -470,12 +470,57 @@ def main_set_line(ladder: Dict[str, Dict[str, Dict[str, float]]]):
     return best
 
 
+def _name_tokens(s: str) -> frozenset:
+    """Токены имени: всё кроме букв/цифр — разделители."""
+    return frozenset(t for t in re.split(r"[^а-яa-zё0-9]+", s) if t)
+
+
+def player_norm(name: str):
+    """Нормализация имени игрока → (инициал, все_токены, токены_фамилии).
+
+    Понимает форматы:
+      «Гильен Меса, Альваро» — листинг (фамилия, имя)
+      «А.Гильен Меса»        — дерево результатов (инициал. фамилия)
+    """
+    s = (name or "").strip().lower().replace("ё", "е")
+    s = re.sub(r"\s+", " ", s)
+    surname, first = s, ""
+    if "," in s:
+        surname, _, first = s.partition(",")
+    else:
+        m = re.match(r"^([а-яa-z])\s*\.\s*(.+)$", s)
+        if m:
+            first, surname = m.group(1), m.group(2)
+    surname = surname.replace("ё", "е")
+    atoks = _name_tokens(s)
+    stoks = frozenset(t for t in _name_tokens(surname) if len(t) > 1)
+    init = ""
+    if first:
+        parts = [p for p in re.split(r"[^а-яa-z]", first.strip()) if p]
+        init = parts[0][:1] if parts else ""
+    return init, atoks, stoks
+
+
+def players_match(a: str, b: str) -> bool:
+    """Одно ли это имя игрока в разных форматах (листинг ↔ дерево результатов)."""
+    return _norm_match(player_norm(a), player_norm(b))
+
+
+def _norm_match(na, nb) -> bool:
+    """Сравнение ПРЕДВЫЧИСЛЕННЫХ нормализованных имён (быстро)."""
+    (ia, ta, sa), (ib, tb, sb) = na, nb
+    if ta and ta == tb:
+        return True
+    return bool(sa) and sa == sb and (not ia or not ib or ia == ib)
+
+
 class MarathonClient:
     def __init__(self, config: dict):
         self.config = config
         self.timeout = config.get("http_timeout_sec", 30)
         self.retries = config.get("http_retries", 3)
         self._resulttree_cache: Optional[dict] = None
+        self._resulttree_by_name: Optional[dict] = None
         self._resulttree_ts = 0.0
 
     # ------------------------------------------------------------ базовые
@@ -609,7 +654,60 @@ class MarathonClient:
             walk(sport)
         self._resulttree_cache = out
         self._resulttree_ts = time.time()
+        self._build_resulttree_index()
         return out
+
+    def _build_resulttree_index(self):
+        """Индекс дерева результатов для поиска по именам игроков.
+
+        treeId в дереве результатов НЕ совпадает с treeId листингов, поэтому
+        результаты ищутся по именам игроков (± время старта матча).
+        Имена преднормализуются один раз — поиск по 40k+ записей быстрый.
+        """
+        entries = []
+        for tid, info in (self._resulttree_cache or {}).items():
+            parts = re.split(r"\s+-\s+", info.get("name") or "")
+            if len(parts) != 2 or not info.get("score"):
+                continue
+            entries.append({
+                "tree_id": tid, "name": info["name"], "date": info.get("date"),
+                "score": info["score"],
+                "norm": (player_norm(parts[0]), player_norm(parts[1])),
+            })
+        self._resulttree_by_name = entries
+
+    def resulttree_find(self, players: list, start_ts=None) -> Optional[dict]:
+        """Найти результат матча по именам игроков (и времени старта).
+
+        Возвращает {tree_id, name, date, score} или None. Если под имя подходит
+        несколько матчей — выбирается ближайший по времени старта; без времени
+        старта неоднозначный матч не подхватывается (чтобы не путать партии).
+        """
+        if self._resulttree_by_name is None:
+            self.fetch_resulttree()  # заодно строит индекс
+        if not players or len(players) < 2:
+            return None
+        t0 = player_norm(str(players[0]))
+        t1 = player_norm(str(players[1]))
+        candidates = []
+        for e in (self._resulttree_by_name or []):
+            na, nb = e["norm"]
+            if (_norm_match(t0, na) and _norm_match(t1, nb)) or \
+                    (_norm_match(t0, nb) and _norm_match(t1, na)):
+                candidates.append(e)
+        if not candidates:
+            return None
+        if start_ts:
+            close = [c for c in candidates
+                     if c.get("date") and abs(int(c["date"]) - int(start_ts)) <= 3 * 3600]
+            if close:
+                candidates = close
+            candidates.sort(
+                key=lambda c: abs(int(c.get("date") or 0) - int(start_ts)))
+            return candidates[0]
+        if len(candidates) == 1:
+            return candidates[0]
+        return None  # неоднозначно и без времени старта — не угадываем
 
 
 # ------------------------------------------------------------- счёт и покрытие
@@ -862,6 +960,12 @@ class Tracker:
             age_h = (now_ts() - (st.last_seen or now_ts())) / 3600.0
             info = tree.get(st.tree_id)
             if not info or not info.get("score"):
+                # treeId в дереве результатов не совпадает с листингом:
+                # ищем результат по именам игроков (+ время старта)
+                found = client.resulttree_find(st.players, st.start_ts)
+                if found:
+                    info = {"score": found.get("score", "")}
+            if not info or not info.get("score"):
                 if age_h >= give_up:
                     st.phase = "unresolved"
                     st.result = {"score": "результат не найден", "resolved_ts": now_ts()}
@@ -887,7 +991,8 @@ class Tracker:
                 f"{(st.players[0] if st.players else '?').split(',')[0]}: "
                 f"{COVER_RU[status]} (геймы {games[0]}:{games[1]}, разница {games[0] - games[1]})")
             if st.main_quote.f2_line is not None:
-                status2 = cover_status(st.main_quote.f2_line, *games)
+                # Ф2 — фора игрока 2: её линия применяется ко 2-му игроку
+                status2 = cover_status(st.main_quote.f2_line, games[1], games[0])
                 cover.append(
                     f"Фора (геймы) {st.main_quote.f2_line:+g} для "
                     f"{(st.players[1] if len(st.players) > 1 else '?').split(',')[0]}: "
@@ -1692,7 +1797,7 @@ import gzip as _gzip
 
 FIXTURES_B64 = {
     "prematch_listing.html": (
-        "H4sIAEkhD2sC/+y9e3Pcxpk3+j8/BZZ515SKHAzQuMuS9lDUxVYkWRYl2VY2rwqcATkjDQfcuVCmvKqSrWSTU3Zex052axNf"
+        "H4sIABMlD2sC/+y9e3Pcxpk3+j8/BZZ515SKHAzQuMuS9lDUxVYkWRYl2VY2rwqcATkjDQfcuVCmvKqSrWSTU3Zex052axNf"
         "kvh4a0/VOVuvbEuxLFlK1X4CzFc4n+Q8fQG6gcEQADnkDCk4sTkDNHr68sPT3c/vuRz/u9NvLF195/IZqdFbb52cOY7/SC23"
         "vXZittOfxRc8t35yRjrerXWaGz2pt7XhnZjtee/2qrfcTZdehXJStXr87362dHrx6uLPZqRmu9k77fZc6YT03mzv7uWOt9p8"
         "d/bY7LmLV+e12YXZZveU13I7/e7ssVW31fUWZv0Nr71Yr190O7e9XnfZ23A7bs9rbUUFbvnN9lK/49Zc/83Omba70vLq0c2u"
@@ -2400,7 +2505,7 @@ FIXTURES_B64 = {
         "59aiEGuxEt46uvR/AEgMkIEYVggA"
     ),
     "live_listing.html": (
-        "H4sIAEkhD2sC/+y96XZcRZYw+t9PcUrVX9kuMlNnHoztblk2YMo2LssDmKa1UsojKe1UpjoHG0F7LQ9QRV9GA93FZyjAFLWq"
+        "H4sIABMlD2sC/+y96XZcRZYw+t9PcUrVX9kuMlNnHoztblk2YMo2LssDmKa1UsojKe1UpjoHG0F7LQ9QRV9GA93FZyjAFLWq"
         "77q3+pMHYXkSa/UTZL7CfZK7946IM8bJTMmSM22yKJAUESfGHTv2vPf+6uBrkyffOH5IWWguVvbv2Is/lEqxOr9vrN4awwK/"
         "WNq/Q9nbmK2Xl5pKc3nJ3zfW9N9ujp8rXiiyUminjI/v/dWbkwcnTk68uUMpV8vNg8VmUdmnvDvWfOd43Z8rvz22Z+zloydf"
         "MMZyY+XGAb9SrLcaY3vmipWGnxurLfnViVLpaLF+3m82pvylYr3Y9CvLQYNztXJ1slUvzhZrv68fqhZnKn4pqGz4lbnjrWrT"
@@ -3009,7 +3114,7 @@ FIXTURES_B64 = {
         "Hv4j/4Ncd1LXkX8CKs+5xtwVuMpdfP7lF/4/tyIqgBNCBAA="
     ),
     "event_page.html": (
-        "H4sIAEkhD2sC/+y9e5Mcx3Un+v98ivbIawABdE++HxRB3wEwBEDhJcyAICFrO3qmG5gme7rH3T0AhzIjTGl97RvyvV479kZs"
+        "H4sIABMlD2sC/+y9e5Mcx3Un+v98ivbIawABdE++HxRB3wEwBEDhJcyAICFrO3qmG5gme7rH3T0AhzIjTGl97RvyvV479kZs"
         "KOzVyuGI/WPvjaBlcU2JEh3hTzD4CveT3JOZVZVZ3dWPmq6qmaEgSmJPVVZWVubJ88pzfuftP7j18ObOh4+2avvjg947a2+b"
         "f9V6rf6L6+vDo3VzodNqv7NWe3u0N+wejmvj48PO9fVx55Pxxketly13FdrVNjbe/oMf3Ly1ubP5g7Vat98d32qNW7XrtR+t"
         "jz99NOw8736y/tb67fs7V+n6tfXu6Ean1xoejdbfet7qjTrX1geHnf5mu32/Nfy4Mx5tdw5bw9a40ztOGnw06PZvHg1be63B"
@@ -3722,7 +3827,7 @@ def run_selftest() -> int:
     victim_state = tracker.matches[victim_tree]
     victim_state.phase = "awaiting_result"
     victim_state.main_quote = Quote(f1_line=-3.5, f1_price=1.85,
-                                    f2_line=3.5, f2_price=1.95, ts=now_ts())
+                                    f2_line=2.5, f2_price=1.95, ts=now_ts())
     victim_state.ladder = {"games": {"-3.5": {"h": 1.85, "a": 1.95},
                                      "3.5": {"h": 1.9, "a": 1.9}},
                             "sets": {"-1.5": {"h": 1.9, "a": 1.9}}}
@@ -3732,6 +3837,12 @@ def run_selftest() -> int:
     check("результат: покрытие форы посчитано",
           any("ПОКРЫТА" in c for c in victim_state.result["cover"]),
           "; ".join(victim_state.result["cover"])[:110])
+    # Ф2 +2.5 для игрока 2 при геймах 13:10 → 10+2.5-13 < 0 → НЕ ПОКРЫТА
+    # (проверяет, что фора Ф2 применяется ко ВТОРОМУ игроку, а не к первому)
+    check("результат: фора Ф2 считается от правильного игрока",
+          any("для Алькарас" in c and "НЕ ПОКРЫТА" in c
+              for c in victim_state.result["cover"]),
+          next((c for c in victim_state.result["cover"] if "Алькарас" in c), ""))
     res_txt = os.path.join(tmpdir, "результаты",
                            storage.day_str(now_ts()) + ".txt")
     check("дневной TXT результатов создан и заполнен",
@@ -3749,6 +3860,27 @@ def run_selftest() -> int:
     check("анализ: исход каждого движения форы",
           "Движения форы за матч" in ana_content and "→" in ana_content
           and "новая фора" in ana_content)
+
+    # --- 8. поиск результата по именам игроков (treeId в дереве другие)
+    check("результат: имена «листинг ↔ дерево» распознаются",
+          players_match("Гильен Меса, Альваро", "А.Гильен Меса")
+          and players_match("Хаита, Стефан-Хориа", "С.Хаита")
+          and players_match("Гентили, А. / Пьерони, С.", "А.Гентили / С.Пьерони"))
+    stub = MarathonClient({"http_timeout_sec": 1, "http_retries": 1})
+    stub._resulttree_cache = {
+        1: {"name": "А.Гильен Меса - С.Хаита", "date": 1000,
+            "score": "1:2 (6:1, 3:6, 6:7)"},
+        2: {"name": "М.Леонар - Т.Костович", "date": 5000,
+            "score": "1:2 (4:6, 6:3, 1:6)"},
+    }
+    stub._build_resulttree_index()
+    found = stub.resulttree_find(["Гильен Меса, Альваро", "Хаита, Стефан-Хориа"])
+    check("результат: матч найден в дереве по именам",
+          found is not None and "1:2" in (found or {}).get("score", ""),
+          "" if not found else f"{found['name']} | {found['score']}")
+    swapped = stub.resulttree_find(["Хаита, Стефан-Хориа", "Гильен Меса, Альваро"])
+    check("результат: поиск устойчив к перестановке игроков",
+          swapped is not None and "1:2" in (swapped or {}).get("score", ""))
 
     # --- счёт
     sets, games = parse_score("2:1 (6:7, 6:3, 7:5)")

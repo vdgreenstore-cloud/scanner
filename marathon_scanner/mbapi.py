@@ -278,12 +278,57 @@ def main_set_line(ladder: Dict[str, Dict[str, Dict[str, float]]]):
     return best
 
 
+def _name_tokens(s: str) -> frozenset:
+    """Токены имени: всё кроме букв/цифр — разделители."""
+    return frozenset(t for t in re.split(r"[^а-яa-zё0-9]+", s) if t)
+
+
+def player_norm(name: str):
+    """Нормализация имени игрока → (инициал, все_токены, токены_фамилии).
+
+    Понимает форматы:
+      «Гильен Меса, Альваро» — листинг (фамилия, имя)
+      «А.Гильен Меса»        — дерево результатов (инициал. фамилия)
+    """
+    s = (name or "").strip().lower().replace("ё", "е")
+    s = re.sub(r"\s+", " ", s)
+    surname, first = s, ""
+    if "," in s:
+        surname, _, first = s.partition(",")
+    else:
+        m = re.match(r"^([а-яa-z])\s*\.\s*(.+)$", s)
+        if m:
+            first, surname = m.group(1), m.group(2)
+    surname = surname.replace("ё", "е")
+    atoks = _name_tokens(s)
+    stoks = frozenset(t for t in _name_tokens(surname) if len(t) > 1)
+    init = ""
+    if first:
+        parts = [p for p in re.split(r"[^а-яa-z]", first.strip()) if p]
+        init = parts[0][:1] if parts else ""
+    return init, atoks, stoks
+
+
+def players_match(a: str, b: str) -> bool:
+    """Одно ли это имя игрока в разных форматах (листинг ↔ дерево результатов)."""
+    return _norm_match(player_norm(a), player_norm(b))
+
+
+def _norm_match(na, nb) -> bool:
+    """Сравнение ПРЕДВЫЧИСЛЕННЫХ нормализованных имён (быстро)."""
+    (ia, ta, sa), (ib, tb, sb) = na, nb
+    if ta and ta == tb:
+        return True
+    return bool(sa) and sa == sb and (not ia or not ib or ia == ib)
+
+
 class MarathonClient:
     def __init__(self, config: dict):
         self.config = config
         self.timeout = config.get("http_timeout_sec", 30)
         self.retries = config.get("http_retries", 3)
         self._resulttree_cache: Optional[dict] = None
+        self._resulttree_by_name: Optional[dict] = None
         self._resulttree_ts = 0.0
 
     # ------------------------------------------------------------ базовые
@@ -417,7 +462,60 @@ class MarathonClient:
             walk(sport)
         self._resulttree_cache = out
         self._resulttree_ts = time.time()
+        self._build_resulttree_index()
         return out
+
+    def _build_resulttree_index(self):
+        """Индекс дерева результатов для поиска по именам игроков.
+
+        treeId в дереве результатов НЕ совпадает с treeId листингов, поэтому
+        результаты ищутся по именам игроков (± время старта матча).
+        Имена преднормализуются один раз — поиск по 40k+ записей быстрый.
+        """
+        entries = []
+        for tid, info in (self._resulttree_cache or {}).items():
+            parts = re.split(r"\s+-\s+", info.get("name") or "")
+            if len(parts) != 2 or not info.get("score"):
+                continue
+            entries.append({
+                "tree_id": tid, "name": info["name"], "date": info.get("date"),
+                "score": info["score"],
+                "norm": (player_norm(parts[0]), player_norm(parts[1])),
+            })
+        self._resulttree_by_name = entries
+
+    def resulttree_find(self, players: list, start_ts=None) -> Optional[dict]:
+        """Найти результат матча по именам игроков (и времени старта).
+
+        Возвращает {tree_id, name, date, score} или None. Если под имя подходит
+        несколько матчей — выбирается ближайший по времени старта; без времени
+        старта неоднозначный матч не подхватывается (чтобы не путать партии).
+        """
+        if self._resulttree_by_name is None:
+            self.fetch_resulttree()  # заодно строит индекс
+        if not players or len(players) < 2:
+            return None
+        t0 = player_norm(str(players[0]))
+        t1 = player_norm(str(players[1]))
+        candidates = []
+        for e in (self._resulttree_by_name or []):
+            na, nb = e["norm"]
+            if (_norm_match(t0, na) and _norm_match(t1, nb)) or \
+                    (_norm_match(t0, nb) and _norm_match(t1, na)):
+                candidates.append(e)
+        if not candidates:
+            return None
+        if start_ts:
+            close = [c for c in candidates
+                     if c.get("date") and abs(int(c["date"]) - int(start_ts)) <= 3 * 3600]
+            if close:
+                candidates = close
+            candidates.sort(
+                key=lambda c: abs(int(c.get("date") or 0) - int(start_ts)))
+            return candidates[0]
+        if len(candidates) == 1:
+            return candidates[0]
+        return None  # неоднозначно и без времени старта — не угадываем
 
 
 # ------------------------------------------------------------- счёт и покрытие

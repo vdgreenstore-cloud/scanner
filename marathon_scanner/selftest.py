@@ -211,7 +211,7 @@ def main() -> int:
     victim_state = tracker.matches[victim_tree]
     victim_state.phase = "awaiting_result"
     victim_state.main_quote = Quote(f1_line=-3.5, f1_price=1.85,
-                                    f2_line=3.5, f2_price=1.95, ts=now_ts())
+                                    f2_line=2.5, f2_price=1.95, ts=now_ts())
     victim_state.ladder = {"games": {"-3.5": {"h": 1.85, "a": 1.95},
                                      "3.5": {"h": 1.9, "a": 1.9}},
                             "sets": {"-1.5": {"h": 1.9, "a": 1.9}}}
@@ -221,6 +221,12 @@ def main() -> int:
     check("результат: покрытие форы посчитано",
           any("ПОКРЫТА" in c for c in victim_state.result["cover"]),
           "; ".join(victim_state.result["cover"])[:110])
+    # Ф2 +2.5 для игрока 2 при геймах 13:10 → 10+2.5-13 < 0 → НЕ ПОКРЫТА
+    # (проверяет, что фора Ф2 применяется ко ВТОРОМУ игроку, а не к первому)
+    check("результат: фора Ф2 считается от правильного игрока",
+          any("для Алькарас" in c and "НЕ ПОКРЫТА" in c
+              for c in victim_state.result["cover"]),
+          next((c for c in victim_state.result["cover"] if "Алькарас" in c), ""))
     res_txt = os.path.join(tmpdir, "результаты",
                            storage.day_str(now_ts()) + ".txt")
     check("дневной TXT результатов создан и заполнен",
@@ -238,6 +244,27 @@ def main() -> int:
     check("анализ: исход каждого движения форы",
           "Движения форы за матч" in ana_content and "→" in ana_content
           and "новая фора" in ana_content)
+
+    # --- 8. поиск результата по именам игроков (treeId в дереве другие)
+    check("результат: имена «листинг ↔ дерево» распознаются",
+          mbapi.players_match("Гильен Меса, Альваро", "А.Гильен Меса")
+          and mbapi.players_match("Хаита, Стефан-Хориа", "С.Хаита")
+          and mbapi.players_match("Гентили, А. / Пьерони, С.", "А.Гентили / С.Пьерони"))
+    stub = mbapi.MarathonClient({"http_timeout_sec": 1, "http_retries": 1})
+    stub._resulttree_cache = {
+        1: {"name": "А.Гильен Меса - С.Хаита", "date": 1000,
+            "score": "1:2 (6:1, 3:6, 6:7)"},
+        2: {"name": "М.Леонар - Т.Костович", "date": 5000,
+            "score": "1:2 (4:6, 6:3, 1:6)"},
+    }
+    stub._build_resulttree_index()
+    found = stub.resulttree_find(["Гильен Меса, Альваро", "Хаита, Стефан-Хориа"])
+    check("результат: матч найден в дереве по именам",
+          found is not None and "1:2" in (found or {}).get("score", ""),
+          "" if not found else f"{found['name']} | {found['score']}")
+    swapped = stub.resulttree_find(["Хаита, Стефан-Хориа", "Гильен Меса, Альваро"])
+    check("результат: поиск устойчив к перестановке игроков",
+          swapped is not None and "1:2" in (swapped or {}).get("score", ""))
 
     # --- счёт
     sets, games = mbapi.parse_score("2:1 (6:7, 6:3, 7:5)")

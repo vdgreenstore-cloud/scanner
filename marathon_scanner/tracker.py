@@ -239,6 +239,12 @@ class Tracker:
             age_h = (now_ts() - (st.last_seen or now_ts())) / 3600.0
             info = tree.get(st.tree_id)
             if not info or not info.get("score"):
+                # treeId в дереве результатов не совпадает с листингом:
+                # ищем результат по именам игроков (+ время старта)
+                found = client.resulttree_find(st.players, st.start_ts)
+                if found:
+                    info = {"score": found.get("score", "")}
+            if not info or not info.get("score"):
                 if age_h >= give_up:
                     st.phase = "unresolved"
                     st.result = {"score": "результат не найден", "resolved_ts": now_ts()}
@@ -264,7 +270,8 @@ class Tracker:
                 f"{(st.players[0] if st.players else '?').split(',')[0]}: "
                 f"{COVER_RU[status]} (геймы {games[0]}:{games[1]}, разница {games[0] - games[1]})")
             if st.main_quote.f2_line is not None:
-                status2 = cover_status(st.main_quote.f2_line, *games)
+                # Ф2 — фора игрока 2: её линия применяется ко 2-му игроку
+                status2 = cover_status(st.main_quote.f2_line, games[1], games[0])
                 cover.append(
                     f"Фора (геймы) {st.main_quote.f2_line:+g} для "
                     f"{(st.players[1] if len(st.players) > 1 else '?').split(',')[0]}: "
