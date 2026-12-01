@@ -73,6 +73,12 @@ class Analyzer:
         """Инкрементально добавить результат матча."""
         self.results_by_tree[int(rec["tree_id"])] = rec
 
+    def match_moves(self, tree_id: int) -> List[Dict[str, Any]]:
+        """Все смены линий форы одного матча (для итогового анализа по матчу)."""
+        tree_id = int(tree_id)
+        return [m for m in self.line_moves
+                if int(m.get("tree_id", -1)) == tree_id]
+
     # ------------------------------------------------------------- расчёты
     @staticmethod
     def _cover_from_result(result: Optional[Dict[str, Any]], kind: str, new_line: float) -> Optional[bool]:
@@ -140,8 +146,14 @@ class Analyzer:
                        "pattern": f"Δ={new_l - old_l:+g}"}
         return out
 
-    def hint_lines(self, analysis: Optional[Dict[str, Any]]) -> List[str]:
-        """Человекочитаемые подсказки (для TXT и Telegram)."""
+    def hint_lines(self, analysis: Optional[Dict[str, Any]],
+                   change=None) -> List[str]:
+        """Человекочитаемые подсказки (для TXT и Telegram).
+
+        При достаточной статистике добавляется КОНКРЕТНАЯ подсказка:
+        какая фора на какого игрока (и с каким кэфом) чаще выигрывала
+        в таких же ситуациях раньше.
+        """
         if not analysis or not analysis.get("found"):
             return []
         st = analysis["stats"]
@@ -167,17 +179,40 @@ class Analyzer:
             c = st["covered"]
             lines.append(f"  Статистика исходов: новая фора ({kind_ru}) покрыта в "
                          f"{c} из {n} ({pct}%)" + (f", возвратов {st['pushes']}" if st['pushes'] else ""))
-            if pct >= 65:
-                lines.append(f"  Подсказка: исторически такая смена линии чаще "
-                             f"«проходила» для новой форы ({pct}% ≥ 65%) — против ставки "
-                             f"на плюсовую сторону движение было слабым")
-            elif pct <= 35:
-                lines.append(f"  Подсказка: исторически новая фора после такого "
-                             f"движения НЕ покрывалась в {100 - pct}% случаев — "
-                             f"ставки против новой линии выглядели лучше")
+            rec = self._recommend(change, analysis, st, pct, kind_ru)
+            if rec:
+                lines.append("  ПОДСКАЗКА: " + rec)
         elif st["resolved"] > 0:
             lines.append(f"  Исходов пока мало: покрыта {st['covered']} из "
                          f"{st['resolved']} завершённых — статистика ненадёжна")
         else:
             lines.append("  Завершённых матчей с таким движением пока нет — данных для % нет")
         return lines
+
+    def _recommend(self, change, analysis: Dict[str, Any], st: Dict[str, Any],
+                   pct: int, kind_ru: str) -> Optional[str]:
+        """Конкретная подсказка: какая фора на какого игрока (и кэф) выигрывает
+        в таких ситуациях чаще. Только при уверенной статистике (≥65% или ≤35%)."""
+        if change is None or getattr(change, "new_line", None) is None:
+            return None
+        names = [p.split(",")[0].strip() for p in (change.players or ["?", "?"])]
+        p1 = names[0] if names else "?"
+        p2 = names[1] if len(names) > 1 else "соперник"
+        new_l = float(change.new_line)
+        n = st["resolved"]
+        c = st["covered"]
+        lost = n - c - st.get("pushes", 0)
+        if pct >= 65:
+            odds = f" (кэф ~{change.new_price:g})" if change.new_price else ""
+            return (f"в {c} из {n} ({pct}%) таких случаев ВЫИГРЫВАЛА новая фора "
+                    f"{new_l:+g} на {p1}{odds} — {kind_ru}")
+        if pct <= 35 and lost > 0:
+            f2_l = getattr(change, "f2_line", None)
+            f2_p = getattr(change, "f2_price", None)
+            if f2_l is None:
+                f2_l = -new_l
+            odds = f" (кэф ~{f2_p:g})" if f2_p else ""
+            return (f"в {lost} из {n} ({round(100.0 * lost / n)}%) таких случаев новая "
+                    f"фора НЕ проходила — чаще выигрывала фора {float(f2_l):+g} "
+                    f"на {p2}{odds} — {kind_ru}")
+        return None

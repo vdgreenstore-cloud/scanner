@@ -4,13 +4,15 @@
 
 Следит за изменениями ФОР (геймы и сеты) на странице тенниса Marathonbet
 и в лайве, пишет ТОЛЬКО изменения фор в дневные файлы по датам,
-в конце каждого матча показывает результат (счёт + покрытие фор) и
-подсказывает, если такие же показатели уже встречались раньше.
+в конце каждого матча показывает результат (счёт + покрытие фор),
+сохраняет итоговый анализ по каждому матчу (какая фора выиграла) и
+подсказывает при повторении уже встречавшихся ситуаций — конкретно:
+какая фора на какого игрока и с каким кэфом чаще выигрывала.
 
 Нужен только Python 3.9+ — внешних пакетов НЕТ, pip install не требуется.
 
 КОМАНДЫ:
-    python3 marathon_scanner.py --selftest           офлайн-проверка (28 тестов)
+    python3 marathon_scanner.py --selftest           офлайн-проверка (32 теста)
     python3 marathon_scanner.py --once               один цикл сканирования
     python3 marathon_scanner.py                       вечный цикл (Ctrl+C — стоп)
     python3 marathon_scanner.py --status              сводка по состоянию
@@ -23,6 +25,9 @@
 ФАЙЛЫ (появляются рядом с программой, в data/):
     data/изменения_фор/ГГГГ-ММ-ДД.txt   — только изменения фор
     data/результаты/ГГГГ-ММ-ДД.txt      — счёт + ПОКРЫТА / НЕ ПОКРЫТА / ВОЗВРАТ
+    data/анализ/ГГГГ-ММ-ДД.txt           — итоговый анализ по каждому матчу:
+                                           счёт, победитель, какая фора
+                                           выиграла (исход каждого движения)
     data/history.jsonl                   — машинная история (для подсказок)
     data/state.json                      — текущее состояние матчей
 
@@ -183,6 +188,10 @@ class Change:
     old_price: Optional[float] = None
     new_price: Optional[float] = None
     side: str = ""       # "" | 1 | 2 (для лестницы: чья сторона)
+    # зеркальная сторона (Ф2) для смены основной линии — нужна для
+    # конкретной подсказки «какая фора/кэф/игрок выиграет»
+    f2_line: Optional[float] = None
+    f2_price: Optional[float] = None
     start_ts: Optional[int] = None
     live_score: str = ""
     event_id: int = 0
@@ -202,7 +211,8 @@ class Change:
             "main": self.main,
             "old_line": self.old_line, "new_line": self.new_line,
             "old_price": self.old_price, "new_price": self.new_price,
-            "side": self.side, "start_ts": self.start_ts,
+            "side": self.side, "f2_line": self.f2_line, "f2_price": self.f2_price,
+            "start_ts": self.start_ts,
             "live_score": self.live_score,
         }
 
@@ -738,7 +748,8 @@ class Tracker:
                 and abs(new.f1_line - old.f1_line) > 1e-9:
             out.append(Change(
                 ts=now_ts(), what="line", old_line=old.f1_line, new_line=new.f1_line,
-                old_price=old.f1_price, new_price=new.f1_price, **base))
+                old_price=old.f1_price, new_price=new.f1_price,
+                f2_line=new.f2_line, f2_price=new.f2_price, **base))
         elif self.track_odds and not old.is_empty():
             best = None
             for side, op, np_ in ((1, old.f1_price, new.f1_price),
@@ -821,7 +832,7 @@ class Tracker:
             hint_lines = []
             if ch.what in ("line", "main_set"):
                 analysis = self.analyzer.analyze_change(ch)
-                hint_lines = self.analyzer.hint_lines(analysis)
+                hint_lines = self.analyzer.hint_lines(analysis, ch)
             self.storage.save_change(ch, hint_lines)
             self.analyzer.add_move(ch.to_dict())
             self.notifier.change(ch, hint_lines)
@@ -905,11 +916,60 @@ class Tracker:
         st.result = result
         st.phase = "finished"
         lines = self.storage.save_result(st, result)
+        # итоговый анализ по матчу: результат + исход каждого движения форы
+        self.storage.save_analysis(st, result, self._moves_summary(st, result))
         self.analyzer.add_result({
             "type": "result", "ts": result["resolved_ts"], "tree_id": st.tree_id,
             "players": st.players, "tournament": st.tournament, "score": score,
             "sets": result["sets"], "games": result["games"], "winner": winner})
         self.notifier.result(st, result)
+
+    def _moves_summary(self, st: MatchState, result: Dict[str, Any]) -> List[str]:
+        """Итог по каждому движению форы матча: выиграла ли новая фора.
+
+        Источник — история смен линий этого матча (kind игры/сеты),
+        итог — по фактическому счёту: ПОКРЫТА / НЕ ПОКРЫТА / ВОЗВРАТ.
+        Одинаковые повторы схлопываются (×N), как и в дневном файле.
+        """
+        moves = self.analyzer.match_moves(st.tree_id)
+        if not moves:
+            return []
+        sets, games = result.get("sets"), result.get("games")
+        # схлопывание одинаковых движений: ключ = рынок + линии + кэфы
+        uniq: Dict[tuple, List[Dict[str, Any]]] = {}
+        order: List[tuple] = []
+        for mv in sorted(moves, key=lambda m: m.get("ts") or 0):
+            key = (mv.get("kind"), mv.get("old_line"), mv.get("new_line"),
+                   mv.get("old_price"), mv.get("new_price"))
+            if key not in uniq:
+                uniq[key] = []
+                order.append(key)
+            uniq[key].append(mv)
+        out = [f"Движения форы за матч: записей {len(moves)}, "
+               f"уникальных {len(order)} (итог каждого — по счёту)"]
+        for key in order:
+            group = uniq[key]
+            mv = group[-1]  # время последнего повтора
+            kind = mv.get("kind") or "games"
+            new_l = mv.get("new_line")
+            if new_l is None:
+                continue
+            score = games if kind == "games" else sets
+            status_ru = "— (счёта по геймам нет)"
+            if score:
+                status_ru = COVER_RU[cover_status(float(new_l), *score)]
+            old_l = mv.get("old_line")
+            op, np_ = mv.get("old_price"), mv.get("new_price")
+            line_desc = (f"{old_l:+g} → {new_l:+g}" if old_l is not None
+                         else f"{new_l:+g}")
+            odds_desc = (f" (кэф {op:g} → {np_:g})"
+                         if op is not None and np_ is not None else "")
+            rep = f", повтор ×{len(group)}" if len(group) > 1 else ""
+            kind_ru = "геймы" if kind == "games" else "сеты"
+            out.append(f"  [{self.storage.time_str(mv.get('ts') or 0)}] "
+                       f"Фора ({kind_ru}) {line_desc}{odds_desc}{rep}: "
+                       f"новая фора {new_l:+g} — {status_ru}")
+        return out
 
     # ------------------------------------------------------------- чистка
     def cleanup(self):
@@ -1002,6 +1062,12 @@ class Analyzer:
         """Инкрементально добавить результат матча."""
         self.results_by_tree[int(rec["tree_id"])] = rec
 
+    def match_moves(self, tree_id: int) -> List[Dict[str, Any]]:
+        """Все смены линий форы одного матча (для итогового анализа по матчу)."""
+        tree_id = int(tree_id)
+        return [m for m in self.line_moves
+                if int(m.get("tree_id", -1)) == tree_id]
+
     # ------------------------------------------------------------- расчёты
     @staticmethod
     def _cover_from_result(result: Optional[Dict[str, Any]], kind: str, new_line: float) -> Optional[bool]:
@@ -1069,8 +1135,14 @@ class Analyzer:
                        "pattern": f"Δ={new_l - old_l:+g}"}
         return out
 
-    def hint_lines(self, analysis: Optional[Dict[str, Any]]) -> List[str]:
-        """Человекочитаемые подсказки (для TXT и Telegram)."""
+    def hint_lines(self, analysis: Optional[Dict[str, Any]],
+                   change=None) -> List[str]:
+        """Человекочитаемые подсказки (для TXT и Telegram).
+
+        При достаточной статистике добавляется КОНКРЕТНАЯ подсказка:
+        какая фора на какого игрока (и с каким кэфом) чаще выигрывала
+        в таких же ситуациях раньше.
+        """
         if not analysis or not analysis.get("found"):
             return []
         st = analysis["stats"]
@@ -1096,14 +1168,9 @@ class Analyzer:
             c = st["covered"]
             lines.append(f"  Статистика исходов: новая фора ({kind_ru}) покрыта в "
                          f"{c} из {n} ({pct}%)" + (f", возвратов {st['pushes']}" if st['pushes'] else ""))
-            if pct >= 65:
-                lines.append(f"  Подсказка: исторически такая смена линии чаще "
-                             f"«проходила» для новой форы ({pct}% ≥ 65%) — против ставки "
-                             f"на плюсовую сторону движение было слабым")
-            elif pct <= 35:
-                lines.append(f"  Подсказка: исторически новая фора после такого "
-                             f"движения НЕ покрывалась в {100 - pct}% случаев — "
-                             f"ставки против новой линии выглядели лучше")
+            rec = self._recommend(change, analysis, st, pct, kind_ru)
+            if rec:
+                lines.append("  ПОДСКАЗКА: " + rec)
         elif st["resolved"] > 0:
             lines.append(f"  Исходов пока мало: покрыта {st['covered']} из "
                          f"{st['resolved']} завершённых — статистика ненадёжна")
@@ -1111,12 +1178,41 @@ class Analyzer:
             lines.append("  Завершённых матчей с таким движением пока нет — данных для % нет")
         return lines
 
+    def _recommend(self, change, analysis: Dict[str, Any], st: Dict[str, Any],
+                   pct: int, kind_ru: str) -> Optional[str]:
+        """Конкретная подсказка: какая фора на какого игрока (и кэф) выигрывает
+        в таких ситуациях чаще. Только при уверенной статистике (≥65% или ≤35%)."""
+        if change is None or getattr(change, "new_line", None) is None:
+            return None
+        names = [p.split(",")[0].strip() for p in (change.players or ["?", "?"])]
+        p1 = names[0] if names else "?"
+        p2 = names[1] if len(names) > 1 else "соперник"
+        new_l = float(change.new_line)
+        n = st["resolved"]
+        c = st["covered"]
+        lost = n - c - st.get("pushes", 0)
+        if pct >= 65:
+            odds = f" (кэф ~{change.new_price:g})" if change.new_price else ""
+            return (f"в {c} из {n} ({pct}%) таких случаев ВЫИГРЫВАЛА новая фора "
+                    f"{new_l:+g} на {p1}{odds} — {kind_ru}")
+        if pct <= 35 and lost > 0:
+            f2_l = getattr(change, "f2_line", None)
+            f2_p = getattr(change, "f2_price", None)
+            if f2_l is None:
+                f2_l = -new_l
+            odds = f" (кэф ~{f2_p:g})" if f2_p else ""
+            return (f"в {lost} из {n} ({round(100.0 * lost / n)}%) таких случаев новая "
+                    f"фора НЕ проходила — чаще выигрывала фора {float(f2_l):+g} "
+                    f"на {p2}{odds} — {kind_ru}")
+        return None
+
 # ============================================================================
 #  ХРАНЕНИЕ: ДНЕВНЫЕ TXT, ИСТОРИЯ, СОСТОЯНИЕ
 # ============================================================================
 
 CHANGE_DIR = "изменения_фор"
 RESULT_DIR = "результаты"
+ANALYSIS_DIR = "анализ"              # итоговый анализ по каждому матчу
 COLLAPSE_FILE = "collapse.json"   # реестр последних записей (для схлопывания ×N)
 
 WHAT_RU = {
@@ -1140,8 +1236,10 @@ class Storage:
         self.tz = tz
         self.changes_dir = os.path.join(data_dir, CHANGE_DIR)
         self.results_dir = os.path.join(data_dir, RESULT_DIR)
+        self.analysis_dir = os.path.join(data_dir, ANALYSIS_DIR)
         os.makedirs(self.changes_dir, exist_ok=True)
         os.makedirs(self.results_dir, exist_ok=True)
+        os.makedirs(self.analysis_dir, exist_ok=True)
         self.history_path = os.path.join(data_dir, "history.jsonl")
         self.state_path = os.path.join(data_dir, "state.json")
         self.collapse_path = os.path.join(data_dir, COLLAPSE_FILE)
@@ -1347,6 +1445,41 @@ class Storage:
             "winner": result.get("winner"),
         })
         return lines
+
+    # --------------------------------------------- дневной TXT итогового анализа
+    def save_analysis(self, st: MatchState, result: Dict[str, Any],
+                      move_lines: Optional[list] = None) -> None:
+        """Сохранить ИТОГОВЫЙ АНАЛИЗ по матчу в дневной TXT «анализ/».
+
+        Итоговый результат матча (счёт, победитель, покрытие фор) +
+        исход каждого зафиксированного движения форы этого матча
+        (какая фора в итоге выиграла — ПОКРЫТА / НЕ ПОКРЫТА / ВОЗВРАТ).
+        """
+        ts = result.get("resolved_ts") or int(__import__("time").time())
+        day = self.day_str(ts)
+        path = os.path.join(self.analysis_dir, f"{day}.txt")
+        header_needed = not os.path.exists(path)
+        lines = []
+        if header_needed:
+            lines.append("=" * 78)
+            lines.append(f"  ИТОГОВЫЙ АНАЛИЗ МАТЧЕЙ — ТЕННИС (Marathonbet) — {self.day_ru(ts)}")
+            lines.append("=" * 78)
+        vs = " — ".join(p.split(",")[0] for p in (st.players or ["?", "?"]))
+        lines.append("")
+        lines.append(f"[{self.time_str(ts)}] ИТОГ ПО МАТЧУ: {vs}"
+                     + (f"  |  {st.tournament}" if st.tournament else ""))
+        lines.append(f"  Результат: {result.get('score', '?')}")
+        # кто выиграл и какие форы покрыл финальный счёт
+        for line_info in result.get("cover", []):
+            lines.append("  " + line_info)
+        # исход каждого движения форы, зафиксированного в матче
+        if move_lines:
+            for ml in move_lines:
+                lines.append("  " + ml.strip())
+        else:
+            lines.append("  Движений форы за матч не зафиксировано")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
 
 # ============================================================================
 #  ОПОВЕЩЕНИЯ: ЦВЕТНАЯ КОНСОЛЬ + TELEGRAM
@@ -1559,7 +1692,7 @@ import gzip as _gzip
 
 FIXTURES_B64 = {
     "prematch_listing.html": (
-        "H4sIAJPbDWsC/+y9e3Pcxpk3+j8/BZZ515SKHAzQuMuS9lDUxVYkWRYl2VY2rwqcATkjDQfcuVCmvKqSrWSTU3Zex052axNf"
+        "H4sIAEkhD2sC/+y9e3Pcxpk3+j8/BZZ515SKHAzQuMuS9lDUxVYkWRYl2VY2rwqcATkjDQfcuVCmvKqSrWSTU3Zex052axNf"
         "kvh4a0/VOVuvbEuxLFlK1X4CzFc4n+Q8fQG6gcEQADnkDCk4sTkDNHr68sPT3c/vuRz/u9NvLF195/IZqdFbb52cOY7/SC23"
         "vXZittOfxRc8t35yRjrerXWaGz2pt7XhnZjtee/2qrfcTZdehXJStXr87362dHrx6uLPZqRmu9k77fZc6YT03mzv7uWOt9p8"
         "d/bY7LmLV+e12YXZZveU13I7/e7ssVW31fUWZv0Nr71Yr190O7e9XnfZ23A7bs9rbUUFbvnN9lK/49Zc/83Omba70vLq0c2u"
@@ -2267,7 +2400,7 @@ FIXTURES_B64 = {
         "59aiEGuxEt46uvR/AEgMkIEYVggA"
     ),
     "live_listing.html": (
-        "H4sIAJPbDWsC/+y96XZcRZYw+t9PcUrVX9kuMlNnHoztblk2YMo2LssDmKa1UsojKe1UpjoHG0F7LQ9QRV9GA93FZyjAFLWq"
+        "H4sIAEkhD2sC/+y96XZcRZYw+t9PcUrVX9kuMlNnHoztblk2YMo2LssDmKa1UsojKe1UpjoHG0F7LQ9QRV9GA93FZyjAFLWq"
         "77q3+pMHYXkSa/UTZL7CfZK7946IM8bJTMmSM22yKJAUESfGHTv2vPf+6uBrkyffOH5IWWguVvbv2Is/lEqxOr9vrN4awwK/"
         "WNq/Q9nbmK2Xl5pKc3nJ3zfW9N9ujp8rXiiyUminjI/v/dWbkwcnTk68uUMpV8vNg8VmUdmnvDvWfOd43Z8rvz22Z+zloydf"
         "MMZyY+XGAb9SrLcaY3vmipWGnxurLfnViVLpaLF+3m82pvylYr3Y9CvLQYNztXJ1slUvzhZrv68fqhZnKn4pqGz4lbnjrWrT"
@@ -2876,7 +3009,7 @@ FIXTURES_B64 = {
         "Hv4j/4Ncd1LXkX8CKs+5xtwVuMpdfP7lF/4/tyIqgBNCBAA="
     ),
     "event_page.html": (
-        "H4sIAJPbDWsC/+y9e5Mcx3Un+v98ivbIawABdE++HxRB3wEwBEDhJcyAICFrO3qmG5gme7rH3T0AhzIjTGl97RvyvV479kZs"
+        "H4sIAEkhD2sC/+y9e5Mcx3Un+v98ivbIawABdE++HxRB3wEwBEDhJcyAICFrO3qmG5gme7rH3T0AhzIjTGl97RvyvV479kZs"
         "KOzVyuGI/WPvjaBlcU2JEh3hTzD4CveT3JOZVZVZ3dWPmq6qmaEgSmJPVVZWVubJ88pzfuftP7j18ObOh4+2avvjg947a2+b"
         "f9V6rf6L6+vDo3VzodNqv7NWe3u0N+wejmvj48PO9fVx55Pxxketly13FdrVNjbe/oMf3Ly1ubP5g7Vat98d32qNW7XrtR+t"
         "jz99NOw8736y/tb67fs7V+n6tfXu6Ean1xoejdbfet7qjTrX1geHnf5mu32/Nfy4Mx5tdw5bw9a40ztOGnw06PZvHg1be63B"
@@ -3569,7 +3702,7 @@ def run_selftest() -> int:
         ch2 = [c for c in ch2 if c.what == "line" and c.tree_id == victim2_tree]
         # фора Ф1 = old-1: (13 + old-1) - 10 > 0 при old=5.5 -> покрыта
         analysis = analyzer.analyze_change(ch2[0]) if ch2 else None
-        hints = analyzer.hint_lines(analysis)
+        hints = analyzer.hint_lines(analysis, ch2[0] if ch2 else None)
         joined = " ".join(hints)
         check("анализатор: «УЖЕ БЫЛО» найдено",
               analysis is not None and analysis.get("found") and analysis.get("exact"),
@@ -3577,6 +3710,9 @@ def run_selftest() -> int:
               f"exact={analysis.get('exact')} pattern={analysis.get('pattern')}")
         check("анализатор: подсказка в % есть",
               "%" in joined and "из 5" in joined, joined[:120])
+        check("подсказка: конкретная — фора, игрок, кэф",
+              "ПОДСКАЗКА" in joined and "ВЫИГРЫВАЛА" in joined and "кэф ~" in joined,
+              next((h for h in hints if "ПОДСКАЗКА" in h), "")[:130])
         tracker.commit_changes(ch2)
         content = open(changes_txt, encoding="utf-8").read()
         check("TXT: подсказка записана в дневной файл",
@@ -3601,6 +3737,18 @@ def run_selftest() -> int:
     check("дневной TXT результатов создан и заполнен",
           os.path.exists(res_txt) and "МАТЧ ОКОНЧЕН" in
           open(res_txt, encoding="utf-8").read())
+
+    # --- 7. итоговый анализ по матчу (файл анализ/)
+    ana_txt = os.path.join(tmpdir, "анализ", storage.day_str(now_ts()) + ".txt")
+    check("анализ: файл итогового анализа создан", os.path.exists(ana_txt))
+    ana_content = (open(ana_txt, encoding="utf-8").read()
+                   if os.path.exists(ana_txt) else "")
+    check("анализ: итог матча — счёт + покрытие фор",
+          "ИТОГ ПО МАТЧУ" in ana_content and "2:0 (7:6, 6:4)" in ana_content
+          and "ПОКРЫТА" in ana_content, ana_content[:80].replace("\n", " "))
+    check("анализ: исход каждого движения форы",
+          "Движения форы за матч" in ana_content and "→" in ana_content
+          and "новая фора" in ana_content)
 
     # --- счёт
     sets, games = parse_score("2:1 (6:7, 6:3, 7:5)")

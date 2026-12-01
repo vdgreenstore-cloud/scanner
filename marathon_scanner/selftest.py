@@ -7,8 +7,10 @@
   2) парсинг лайв-листинга (счёт, фора)
   3) парсинг лестницы фор со страницы матча (геймы + сеты)
   4) детекцию изменения форы + запись в дневной TXT
-  5) анализатор: «уже было» + подсказки в %
-  6) финализацию результата (счёт, покрытие фор)
+  5) анализатор: «уже было» + подсказки в % + конкретная подсказка
+     (какая фора / кэф / игрок выигрывает)
+  6) финализацию результата (счёт, покрытие фор) + итоговый
+     анализ по матчу в файл «анализ/»
 """
 from __future__ import annotations
 
@@ -189,7 +191,7 @@ def main() -> int:
         ch2 = [c for c in ch2 if c.what == "line" and c.tree_id == victim2_tree]
         # фора Ф1 = old-1: (13 + old-1) - 10 > 0 при old=5.5 -> покрыта
         analysis = analyzer.analyze_change(ch2[0]) if ch2 else None
-        hints = analyzer.hint_lines(analysis)
+        hints = analyzer.hint_lines(analysis, ch2[0] if ch2 else None)
         joined = " ".join(hints)
         check("анализатор: «УЖЕ БЫЛО» найдено",
               analysis is not None and analysis.get("found") and analysis.get("exact"),
@@ -197,6 +199,9 @@ def main() -> int:
               f"exact={analysis.get('exact')} pattern={analysis.get('pattern')}")
         check("анализатор: подсказка в % есть",
               "%" in joined and "из 5" in joined, joined[:120])
+        check("подсказка: конкретная — фора, игрок, кэф",
+              "ПОДСКАЗКА" in joined and "ВЫИГРЫВАЛА" in joined and "кэф ~" in joined,
+              next((h for h in hints if "ПОДСКАЗКА" in h), "")[:130])
         tracker.commit_changes(ch2)
         content = open(changes_txt, encoding="utf-8").read()
         check("TXT: подсказка записана в дневной файл",
@@ -221,6 +226,18 @@ def main() -> int:
     check("дневной TXT результатов создан и заполнен",
           os.path.exists(res_txt) and "МАТЧ ОКОНЧЕН" in
           open(res_txt, encoding="utf-8").read())
+
+    # --- 7. итоговый анализ по матчу (файл анализ/)
+    ana_txt = os.path.join(tmpdir, "анализ", storage.day_str(now_ts()) + ".txt")
+    check("анализ: файл итогового анализа создан", os.path.exists(ana_txt))
+    ana_content = (open(ana_txt, encoding="utf-8").read()
+                   if os.path.exists(ana_txt) else "")
+    check("анализ: итог матча — счёт + покрытие фор",
+          "ИТОГ ПО МАТЧУ" in ana_content and "2:0 (7:6, 6:4)" in ana_content
+          and "ПОКРЫТА" in ana_content, ana_content[:80].replace("\n", " "))
+    check("анализ: исход каждого движения форы",
+          "Движения форы за матч" in ana_content and "→" in ana_content
+          and "новая фора" in ana_content)
 
     # --- счёт
     sets, games = mbapi.parse_score("2:1 (6:7, 6:3, 7:5)")

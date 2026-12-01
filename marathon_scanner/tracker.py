@@ -125,7 +125,8 @@ class Tracker:
                 and abs(new.f1_line - old.f1_line) > 1e-9:
             out.append(Change(
                 ts=now_ts(), what="line", old_line=old.f1_line, new_line=new.f1_line,
-                old_price=old.f1_price, new_price=new.f1_price, **base))
+                old_price=old.f1_price, new_price=new.f1_price,
+                f2_line=new.f2_line, f2_price=new.f2_price, **base))
         elif self.track_odds and not old.is_empty():
             best = None
             for side, op, np_ in ((1, old.f1_price, new.f1_price),
@@ -208,7 +209,7 @@ class Tracker:
             hint_lines = []
             if ch.what in ("line", "main_set"):
                 analysis = self.analyzer.analyze_change(ch)
-                hint_lines = self.analyzer.hint_lines(analysis)
+                hint_lines = self.analyzer.hint_lines(analysis, ch)
             self.storage.save_change(ch, hint_lines)
             self.analyzer.add_move(ch.to_dict())
             self.notifier.change(ch, hint_lines)
@@ -292,11 +293,60 @@ class Tracker:
         st.result = result
         st.phase = "finished"
         lines = self.storage.save_result(st, result)
+        # итоговый анализ по матчу: результат + исход каждого движения форы
+        self.storage.save_analysis(st, result, self._moves_summary(st, result))
         self.analyzer.add_result({
             "type": "result", "ts": result["resolved_ts"], "tree_id": st.tree_id,
             "players": st.players, "tournament": st.tournament, "score": score,
             "sets": result["sets"], "games": result["games"], "winner": winner})
         self.notifier.result(st, result)
+
+    def _moves_summary(self, st: MatchState, result: Dict[str, Any]) -> List[str]:
+        """Итог по каждому движению форы матча: выиграла ли новая фора.
+
+        Источник — история смен линий этого матча (kind игры/сеты),
+        итог — по фактическому счёту: ПОКРЫТА / НЕ ПОКРЫТА / ВОЗВРАТ.
+        Одинаковые повторы схлопываются (×N), как и в дневном файле.
+        """
+        moves = self.analyzer.match_moves(st.tree_id)
+        if not moves:
+            return []
+        sets, games = result.get("sets"), result.get("games")
+        # схлопывание одинаковых движений: ключ = рынок + линии + кэфы
+        uniq: Dict[tuple, List[Dict[str, Any]]] = {}
+        order: List[tuple] = []
+        for mv in sorted(moves, key=lambda m: m.get("ts") or 0):
+            key = (mv.get("kind"), mv.get("old_line"), mv.get("new_line"),
+                   mv.get("old_price"), mv.get("new_price"))
+            if key not in uniq:
+                uniq[key] = []
+                order.append(key)
+            uniq[key].append(mv)
+        out = [f"Движения форы за матч: записей {len(moves)}, "
+               f"уникальных {len(order)} (итог каждого — по счёту)"]
+        for key in order:
+            group = uniq[key]
+            mv = group[-1]  # время последнего повтора
+            kind = mv.get("kind") or "games"
+            new_l = mv.get("new_line")
+            if new_l is None:
+                continue
+            score = games if kind == "games" else sets
+            status_ru = "— (счёта по геймам нет)"
+            if score:
+                status_ru = COVER_RU[cover_status(float(new_l), *score)]
+            old_l = mv.get("old_line")
+            op, np_ = mv.get("old_price"), mv.get("new_price")
+            line_desc = (f"{old_l:+g} → {new_l:+g}" if old_l is not None
+                         else f"{new_l:+g}")
+            odds_desc = (f" (кэф {op:g} → {np_:g})"
+                         if op is not None and np_ is not None else "")
+            rep = f", повтор ×{len(group)}" if len(group) > 1 else ""
+            kind_ru = "геймы" if kind == "games" else "сеты"
+            out.append(f"  [{self.storage.time_str(mv.get('ts') or 0)}] "
+                       f"Фора ({kind_ru}) {line_desc}{odds_desc}{rep}: "
+                       f"новая фора {new_l:+g} — {status_ru}")
+        return out
 
     # ------------------------------------------------------------- чистка
     def cleanup(self):
