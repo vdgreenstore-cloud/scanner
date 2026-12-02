@@ -42,7 +42,7 @@ jobs:
             echo "::warning::не удалось влить main — работаю на прежнем коде"
           }
 
-      - name: Офлайн-проверка (46 тестов, только при ручном запуске)
+      - name: Офлайн-проверка (49 тестов, только при ручном запуске)
         if: github.event_name == 'workflow_dispatch'
         run: python3 marathon_scanner_standalone/marathon_scanner.py --selftest | tail -3
 
