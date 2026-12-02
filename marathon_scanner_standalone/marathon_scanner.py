@@ -12,7 +12,7 @@
 Нужен только Python 3.9+ — внешних пакетов НЕТ, pip install не требуется.
 
 КОМАНДЫ:
-    python3 marathon_scanner.py --selftest           офлайн-проверка (36 тестов)
+    python3 marathon_scanner.py --selftest           офлайн-проверка (46 тестов)
     python3 marathon_scanner.py --once               один цикл сканирования
     python3 marathon_scanner.py                       вечный цикл (Ctrl+C — стоп)
     python3 marathon_scanner.py --status              сводка по состоянию
@@ -28,6 +28,12 @@
     data/анализ/ГГГГ-ММ-ДД.txt           — итоговый анализ по каждому матчу:
                                            счёт, победитель, какая фора
                                            выиграла (исход каждого движения)
+    data/подсказки/ГГГГ-ММ-ДД.txt         — ТАБЛО ПОДСКАЗОК игрового дня:
+                                           только матчи, которые идут сейчас
+                                           или стартуют сегодня; по каждому —
+                                           конкретная подсказка (≥65% / ≤35%:
+                                           какая фора на какого игрока и с
+                                           каким кэфом чаще выигрывала)
     data/history.jsonl                   — машинная история (для подсказок)
     data/state.json                      — текущее состояние матчей
 
@@ -53,6 +59,7 @@ import urllib.error
 import urllib.request
 import zlib
 from typing import Dict, List, Optional
+from datetime import datetime, timedelta
 from collections import defaultdict
 from datetime import datetime
 from typing import Dict, Any, List, Optional
@@ -1084,7 +1091,7 @@ class Tracker:
                     now - (st.result.get("resolved_ts") or now) > self.keep_finished_days * 86400:
                 del self.matches[tree_id]
 
-    # -------------------------------------------------- выбор матчей для дет. скана
+    # ------------------------------------------- выбор матчей для дет. скана
     def pick_for_detail(self, limit: int) -> List[MatchState]:
         """Приоритет: лайв -> старт в ближайшие часы -> ещё не проверяли -> самые давно."""
         now = now_ts()
@@ -1105,11 +1112,168 @@ class Tracker:
         cand.sort(key=rank)
         return cand[:limit]
 
+    # --------------------------------------- табло подсказок игрового дня
+    def board_matches(self) -> List[MatchState]:
+        """Матчи ИГРОВОГО ДНЯ для табло подсказок.
+
+        Показываются ТОЛЬКО матчи, которые уже идут (live) или стартуют
+        сегодня (прематч на текущие сутки). Завершённые и матчи будущих
+        дней на табло не попадают.
+        """
+        now = now_ts()
+        day0 = datetime.fromtimestamp(now, self.storage.tz).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        day1 = day0 + timedelta(days=1)
+        t0, t1 = int(day0.timestamp()), int(day1.timestamp())
+        board = []
+        for st in self.matches.values():
+            if st.phase == "live":
+                board.append(st)                # уже идёт
+            elif st.phase == "prematch" and st.start_ts and t0 <= st.start_ts < t1:
+                board.append(st)                # стартует сегодня
+        board.sort(key=lambda s: (0 if s.phase == "live" else 1,
+                                   s.start_ts or 0, s.tree_id))
+        return board
+
+    def hints_board(self) -> Dict[str, Any]:
+        """Собрать ТАБЛО ПОДСКАЗОК: матчи, которые идут сейчас или стартуют
+        сегодня, — по каждому КОНКРЕТНАЯ подсказка при уверенной статистике
+        (≥65% / ≤35%: какая фора на какого игрока и с каким кэфом чаще
+        выигрывала в таких же случаях).
+
+        Возвращает {label, lines, total, ready, weak, plain, ts} для записи
+        в папку «подсказки …» (файл перезаписывается каждый цикл).
+        """
+        now = now_ts()
+        track = str(self.config.get("track", "both")).strip().lower()
+        label = {"prematch": "ПРЕМАТЧ", "live": "ЛАЙВ"}.get(track, "ПРЕМАТЧ + ЛАЙВ")
+        ready: List[MatchState] = []
+        weak: List[MatchState] = []
+        plain: List[MatchState] = []
+        lines_ready: List[str] = []
+        lines_weak: List[str] = []
+        lines_plain: List[str] = []
+        for st in self.board_matches():
+            hints = self.analyzer.board_hints(st.tree_id)
+            if any(h.get("status") == "ready" for h in hints):
+                ready.append(st)
+                lines_ready.extend(self._board_block(st, hints))
+            elif hints:
+                weak.append(st)
+                lines_weak.extend(self._board_block(st, hints))
+            else:
+                plain.append(st)
+                lines_plain.append(self._board_oneliner(st))
+        lines: List[str] = []
+        if lines_ready:
+            lines.append(self._board_section("С КОНКРЕТНОЙ ПОДСКАЗКОЙ", len(ready)))
+            lines.append("")
+            lines.extend(lines_ready)
+        if lines_weak:
+            if lines:
+                lines.append("")
+            lines.append(self._board_section("ЖДЁМ УВЕРЕННОЙ СТАТИСТИКИ (65% / 35%)",
+                                             len(weak)))
+            lines.append("")
+            lines.extend(lines_weak)
+        if lines_plain:
+            if lines:
+                lines.append("")
+            lines.append(self._board_section("ИЗМЕНЕНИЙ ФОРЫ ПОКА НЕТ", len(plain)))
+            lines.append("")
+            lines.extend(lines_plain)
+        if not lines:
+            lines.append("Матчей игрового дня сейчас нет: идущих нет, "
+                         "стартующих сегодня тоже")
+        return {"label": label, "lines": lines, "ts": now,
+                "total": len(ready) + len(weak) + len(plain),
+                "ready": len(ready), "weak": len(weak), "plain": len(plain)}
+
+    @staticmethod
+    def _board_section(title: str, n: int) -> str:
+        txt = f"── {title} ({n}) "
+        return txt + "─" * max(3, 78 - len(txt) - 1)
+
+    def _board_head(self, st: MatchState) -> str:
+        """Первая строка блока матча на табло: статус + время + игроки."""
+        vs = " — ".join(p.split(",")[0].strip()
+                        for p in (st.players or ["?", "?"]))
+        if st.phase == "live":
+            score = f", счёт {st.live_score}" if st.live_score else ""
+            return f"▸ ИДЁТ{score}: {vs}"
+        hm = datetime.fromtimestamp(
+            st.start_ts or now_ts(), self.storage.tz).strftime("%H:%M")
+        return f"▸ старт {hm} МСК: {vs}"
+
+    def _board_oneliner(self, st: MatchState) -> str:
+        head = self._board_head(st)[2:]           # без «▸ »
+        tour = f" — {st.tournament}" if st.tournament else ""
+        return f"  • {head}{tour}"
+
+    def _board_block(self, st: MatchState,
+                     hints: List[Dict[str, Any]]) -> List[str]:
+        """Блок матча на табло: матчи + текущие форы + ситуация + подсказка."""
+        out = [self._board_head(st)]
+        if st.tournament:
+            out.append(f"  {st.tournament}")
+        q = st.main_quote
+        if not q.is_empty():
+            parts = []
+            if q.f1_line is not None:
+                kef = f" (кэф {q.f1_price:g})" if q.f1_price is not None else ""
+                parts.append(f"Ф1 {q.f1_line:+g}{kef}")
+            if q.f2_line is not None:
+                kef = f" (кэф {q.f2_price:g})" if q.f2_price is not None else ""
+                parts.append(f"Ф2 {q.f2_line:+g}{kef}")
+            if parts:
+                out.append("  Текущая фора (геймы): " + " / ".join(parts))
+        mset = main_set_line(st.ladder or {})
+        if mset:
+            line_s, cell = mset
+            kef = f" (кэф {cell.get('h'):g})" if cell.get("h") else ""
+            out.append(f"  Текущая фора (сеты): {float(line_s):+g}{kef}")
+        for h in hints:
+            out.extend(self._board_hint_lines(h))
+        return out
+
+    def _board_hint_lines(self, h: Dict[str, Any]) -> List[str]:
+        """Ситуация по одному рынку + статистика + конкретная подсказка."""
+        mv = h.get("move") or {}
+        t = self.storage.time_str(mv.get("ts") or 0)
+        old_l, new_l = mv.get("old_line"), mv.get("new_line")
+        op, np_ = mv.get("old_price"), mv.get("new_price")
+        move_desc = (f"{old_l:+g} → {new_l:+g}" if old_l is not None
+                     else f"{new_l:+g}")
+        kef = f" (кэф {op:g} → {np_:g})" if op is not None and np_ is not None else ""
+        lines = [f"  Ситуация [{t}] ({h.get('kind_ru', '')}): {move_desc}{kef}"]
+        if h.get("status") == "none" or "stats" not in h:
+            lines.append("    похожих ситуаций в истории пока нет — статистике взяться неоткуда")
+            return lines
+        st = h["stats"]
+        pat = "" if h.get("exact") else " (похожие движения)"
+        if st["resolved"]:
+            cov = f", возвратов {st['pushes']}" if st["pushes"] else ""
+            pct = round(100.0 * st["covered"] / st["resolved"])
+            lines.append(f"    уже было {st['total']} раз{pat}: новая фора покрыта "
+                         f"{st['covered']} из {st['resolved']} завершённых "
+                         f"({pct}%){cov}")
+        else:
+            lines.append(f"    уже было {st['total']} раз{pat}, но завершённых "
+                         f"матчей нет — статистики ещё нет")
+        if h.get("status") == "ready" and h.get("recommend"):
+            lines.append(f"  ➤ ПОДСКАЗКА: {h['recommend']}")
+        elif st["resolved"] < self.analyzer.min_samples:
+            lines.append(f"    исходов пока мало ({st['resolved']} < "
+                         f"{self.analyzer.min_samples}) — ждём ещё исходов")
+        else:
+            lines.append("    статистика неуверенная (вне 65% / 35%) — подсказки нет")
+        return lines
+
     def save(self):
         self.storage.save_state(self.matches)
 
 # ============================================================================
-#  АНАЛИЗАТОР: «УЖЕ БЫЛО?» + ПОДСКАЗКИ В ПРОЦЕНТАХ
+#  АНАЛИЗАТОР: «УЖЕ БЫЛО?» + ПОДСКАЗКИ В ПРОЦЕНТАХ + ТАБЛО ПОДСКАЗОК
 # ============================================================================
 
 def _fmt_line(x) -> str:
@@ -1214,6 +1378,28 @@ class Analyzer:
                 "covered": covered, "pushes": pushes, "last": last}
 
     # --------------------------------------------------------------- API
+    def _stats_for(self, kind: str, old_l: float, new_l: float,
+                   phase: str, tree_id: int) -> Optional[Dict[str, Any]]:
+        """Похожие ситуации в истории + статистика покрытия новой линии.
+
+        Сначала ищем ТОЧНОЕ совпадение (kind, old, new, phase), при
+        отсутствии — похожие движения (та же величина шага). Сам матч
+        (tree_id) в свою статистику не входит.
+        """
+        out = None
+        key = (kind, old_l, new_l, phase)
+        moves = [m for m in self.exact.get(key, [])
+                 if m.get("tree_id") != tree_id]  # сам себя не считаем
+        if moves:
+            out = {"exact": True, "stats": self._stats(moves, kind, new_l)}
+        elif self.similar_delta:
+            dkey = (kind, round(new_l - old_l, 3), phase)
+            moves = [m for m in self.delta.get(dkey, [])
+                     if m.get("tree_id") != tree_id]
+            if moves:
+                out = {"exact": False, "stats": self._stats(moves, kind, new_l)}
+        return out
+
     def analyze_change(self, change) -> Optional[Dict[str, Any]]:
         """Анализ изменения ЛИНИИ форы. Возвращает {found, hint, level}."""
         if change.what not in ("line", "main_set"):
@@ -1223,21 +1409,14 @@ class Analyzer:
         if old_l is None or new_l is None:
             return None
         out = None
-        key = (change.kind, old_l, new_l, change.phase)
-        moves = [m for m in self.exact.get(key, [])
-                 if m.get("tree_id") != change.tree_id]  # сам себя не считаем
-        if moves:
-            st = self._stats(moves, change.kind, new_l)
-            out = {"found": True, "exact": True, "stats": st, "kind": change.kind,
-                   "pattern": f"{_fmt_line(old_l)} → {_fmt_line(new_l)}"}
-        elif self.similar_delta:
-            dkey = (change.kind, round(new_l - old_l, 3), change.phase)
-            moves = [m for m in self.delta.get(dkey, [])
-                     if m.get("tree_id") != change.tree_id]
-            if moves:
-                st = self._stats(moves, change.kind, new_l)
-                out = {"found": True, "exact": False, "stats": st, "kind": change.kind,
-                       "pattern": f"Δ={new_l - old_l:+g}"}
+        found = self._stats_for(change.kind, old_l, new_l,
+                                change.phase, change.tree_id)
+        if found:
+            pattern = (f"{_fmt_line(old_l)} → {_fmt_line(new_l)}" if found["exact"]
+                       else f"Δ={new_l - old_l:+g}")
+            out = {"found": True, "exact": found["exact"],
+                   "stats": found["stats"], "kind": change.kind,
+                   "pattern": pattern}
         return out
 
     def hint_lines(self, analysis: Optional[Dict[str, Any]],
@@ -1273,7 +1452,8 @@ class Analyzer:
             c = st["covered"]
             lines.append(f"  Статистика исходов: новая фора ({kind_ru}) покрыта в "
                          f"{c} из {n} ({pct}%)" + (f", возвратов {st['pushes']}" if st['pushes'] else ""))
-            rec = self._recommend(change, analysis, st, pct, kind_ru)
+            rec = self._recommend(change.to_dict() if change is not None else {},
+                                  st, pct, kind_ru)
             if rec:
                 lines.append("  ПОДСКАЗКА: " + rec)
         elif st["resolved"] > 0:
@@ -1283,26 +1463,31 @@ class Analyzer:
             lines.append("  Завершённых матчей с таким движением пока нет — данных для % нет")
         return lines
 
-    def _recommend(self, change, analysis: Dict[str, Any], st: Dict[str, Any],
+    def _recommend(self, rec: Dict[str, Any], st: Dict[str, Any],
                    pct: int, kind_ru: str) -> Optional[str]:
         """Конкретная подсказка: какая фора на какого игрока (и кэф) выигрывает
-        в таких ситуациях чаще. Только при уверенной статистике (≥65% или ≤35%)."""
-        if change is None or getattr(change, "new_line", None) is None:
+        в таких ситуациях чаще. Только при уверенной статистике (≥65% или ≤35%).
+
+        rec — запись истории (dict): players, new_line, new_price, f2_line,
+        f2_price (те же поля, что даёт Change.to_dict()).
+        """
+        if not rec or rec.get("new_line") is None:
             return None
-        names = [p.split(",")[0].strip() for p in (change.players or ["?", "?"])]
+        names = [p.split(",")[0].strip() for p in (rec.get("players") or ["?", "?"])]
         p1 = names[0] if names else "?"
         p2 = names[1] if len(names) > 1 else "соперник"
-        new_l = float(change.new_line)
+        new_l = float(rec.get("new_line"))
         n = st["resolved"]
         c = st["covered"]
         lost = n - c - st.get("pushes", 0)
+        new_price = rec.get("new_price")
         if pct >= 65:
-            odds = f" (кэф ~{change.new_price:g})" if change.new_price else ""
+            odds = f" (кэф ~{new_price:g})" if new_price else ""
             return (f"в {c} из {n} ({pct}%) таких случаев ВЫИГРЫВАЛА новая фора "
                     f"{new_l:+g} на {p1}{odds} — {kind_ru}")
         if pct <= 35 and lost > 0:
-            f2_l = getattr(change, "f2_line", None)
-            f2_p = getattr(change, "f2_price", None)
+            f2_l = rec.get("f2_line")
+            f2_p = rec.get("f2_price")
             if f2_l is None:
                 f2_l = -new_l
             odds = f" (кэф ~{f2_p:g})" if f2_p else ""
@@ -1311,13 +1496,62 @@ class Analyzer:
                     f"на {p2}{odds} — {kind_ru}")
         return None
 
+    # ------------------------------------------------- табло подсказок
+    def board_hints(self, tree_id: int) -> List[Dict[str, Any]]:
+        """Подсказки «табло» для матча: последний ход каждого рынка + свежая
+        статистика по накопленной истории.
+
+        Для каждого рынка (геймы, сеты) берётся ПОСЛЕДНЯЯ смена линии этого
+        матча и пересчитывается: сколько раз такое уже встречалось и как
+        часто новая фора покрывалась. Возвращает список записей вида
+          {kind, kind_ru, move, status, recommend, ...}
+        status:
+          ready — есть КОНКРЕТНАЯ подсказка (статистика уверенная: ≥65% / ≤35%)
+          weak  — ситуация повторялась, но статистика пока неуверенная
+          none  — похожих ситуаций в истории ещё нет
+        """
+        out: List[Dict[str, Any]] = []
+        last_by_kind: Dict[str, Dict[str, Any]] = {}
+        for mv in sorted(self.match_moves(tree_id), key=lambda m: m.get("ts") or 0):
+            last_by_kind[mv.get("kind") or "games"] = mv
+        for kind in ("games", "sets"):
+            mv = last_by_kind.get(kind)
+            if not mv:
+                continue
+            old_l = _norm_line(mv.get("old_line"))
+            new_l = _norm_line(mv.get("new_line"))
+            if old_l is None or new_l is None:
+                continue
+            kind_ru = "геймы" if kind == "games" else "сеты"
+            entry: Dict[str, Any] = {"kind": kind, "kind_ru": kind_ru, "move": mv,
+                                     "status": "none", "recommend": None, "pct": None}
+            found = self._stats_for(kind, old_l, new_l,
+                                    mv.get("phase") or "prematch", int(tree_id))
+            if not found:
+                out.append(entry)
+                continue
+            st = found["stats"]
+            entry["exact"] = found["exact"]
+            entry["stats"] = st
+            entry["status"] = "weak"
+            if st["resolved"] >= self.min_samples:
+                pct = round(100.0 * st["covered"] / st["resolved"])
+                entry["pct"] = pct
+                rec = self._recommend(mv, st, pct, kind_ru)
+                if rec:
+                    entry["recommend"] = rec
+                    entry["status"] = "ready"
+            out.append(entry)
+        return out
+
 # ============================================================================
-#  ХРАНЕНИЕ: ДНЕВНЫЕ TXT, ИСТОРИЯ, СОСТОЯНИЕ
+#  ХРАНЕНИЕ: ДНЕВНЫЕ TXT, ТАБЛО ПОДСКАЗОК, ИСТОРИЯ, СОСТОЯНИЕ
 # ============================================================================
 
 CHANGE_DIR = "изменения_фор"
 RESULT_DIR = "результаты"
 ANALYSIS_DIR = "анализ"              # итоговый анализ по каждому матчу
+HINTS_DIR = "подсказки"               # табло подсказок игрового дня
 COLLAPSE_FILE = "collapse.json"   # реестр последних записей (для схлопывания ×N)
 
 WHAT_RU = {
@@ -1336,15 +1570,19 @@ def _g(v) -> str:
 
 
 class Storage:
-    def __init__(self, data_dir: str, tz):
+    def __init__(self, data_dir: str, tz, hints_dir: Optional[str] = None):
         self.data_dir = data_dir
         self.tz = tz
         self.changes_dir = os.path.join(data_dir, CHANGE_DIR)
         self.results_dir = os.path.join(data_dir, RESULT_DIR)
         self.analysis_dir = os.path.join(data_dir, ANALYSIS_DIR)
+        # табло подсказок игрового дня (по умолчанию — внутри data_dir;
+        # для раздельного прематч/лайв запуска задаётся конфигом hints_dir)
+        self.hints_dir = hints_dir or os.path.join(data_dir, HINTS_DIR)
         os.makedirs(self.changes_dir, exist_ok=True)
         os.makedirs(self.results_dir, exist_ok=True)
         os.makedirs(self.analysis_dir, exist_ok=True)
+        os.makedirs(self.hints_dir, exist_ok=True)
         self.history_path = os.path.join(data_dir, "history.jsonl")
         self.state_path = os.path.join(data_dir, "state.json")
         self.collapse_path = os.path.join(data_dir, COLLAPSE_FILE)
@@ -1586,6 +1824,38 @@ class Storage:
         with open(path, "a", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
 
+    # --------------------------------------------- ТАБЛО ПОДСКАЗОК (игровой день)
+    def save_hints_board(self, board: Dict[str, Any]) -> str:
+        """Перезаписать ТАБЛО ПОДСКАЗОК на сегодня (папка «подсказки …»).
+
+        Это живое табло: файл на текущий день перезаписывается каждый
+        цикл и содержит ТОЛЬКО матчи игрового дня — те, что уже идут
+        (лайв) или стартуют сегодня. Завершённые и будущие дни на табло
+        не попадают; их итоги — в «результаты/» и «анализ/».
+        Возвращает путь к записанному файлу.
+        """
+        ts = int(board.get("ts") or __import__("time").time())
+        day = self.day_str(ts)
+        path = os.path.join(self.hints_dir, f"{day}.txt")
+        head = [
+            "=" * 78,
+            f"  ПОДСКАЗКИ — {board.get('label', '')} — ТЕННИС (Marathonbet) — "
+            f"{self.day_ru(ts)}",
+            "  Только матчи игрового дня: идут сейчас или стартуют сегодня",
+            f"  Обновлено: {self.day_ru(ts)} {self.time_str(ts)} МСК"
+            f" | матчей: {board.get('total', 0)}"
+            f" | с конкретной подсказкой: {board.get('ready', 0)}",
+            "=" * 78,
+        ]
+        body_lines = board.get("lines") or []
+        body = "\n".join(head + [""] + body_lines).rstrip("\n") + "\n"
+        d = self.hints_dir
+        fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(body)
+        os.replace(tmp, path)
+        return path
+
 # ============================================================================
 #  ОПОВЕЩЕНИЯ: ЦВЕТНАЯ КОНСОЛЬ + TELEGRAM
 # ============================================================================
@@ -1797,7 +2067,7 @@ import gzip as _gzip
 
 FIXTURES_B64 = {
     "prematch_listing.html": (
-        "H4sIABMlD2sC/+y9e3Pcxpk3+j8/BZZ515SKHAzQuMuS9lDUxVYkWRYl2VY2rwqcATkjDQfcuVCmvKqSrWSTU3Zex052axNf"
+        "H4sIANI1EGsC/+y9e3Pcxpk3+j8/BZZ515SKHAzQuMuS9lDUxVYkWRYl2VY2rwqcATkjDQfcuVCmvKqSrWSTU3Zex052axNf"
         "kvh4a0/VOVuvbEuxLFlK1X4CzFc4n+Q8fQG6gcEQADnkDCk4sTkDNHr68sPT3c/vuRz/u9NvLF195/IZqdFbb52cOY7/SC23"
         "vXZittOfxRc8t35yRjrerXWaGz2pt7XhnZjtee/2qrfcTZdehXJStXr87362dHrx6uLPZqRmu9k77fZc6YT03mzv7uWOt9p8"
         "d/bY7LmLV+e12YXZZveU13I7/e7ssVW31fUWZv0Nr71Yr190O7e9XnfZ23A7bs9rbUUFbvnN9lK/49Zc/83Omba70vLq0c2u"
@@ -2505,7 +2775,7 @@ FIXTURES_B64 = {
         "59aiEGuxEt46uvR/AEgMkIEYVggA"
     ),
     "live_listing.html": (
-        "H4sIABMlD2sC/+y96XZcRZYw+t9PcUrVX9kuMlNnHoztblk2YMo2LssDmKa1UsojKe1UpjoHG0F7LQ9QRV9GA93FZyjAFLWq"
+        "H4sIANI1EGsC/+y96XZcRZYw+t9PcUrVX9kuMlNnHoztblk2YMo2LssDmKa1UsojKe1UpjoHG0F7LQ9QRV9GA93FZyjAFLWq"
         "77q3+pMHYXkSa/UTZL7CfZK7946IM8bJTMmSM22yKJAUESfGHTv2vPf+6uBrkyffOH5IWWguVvbv2Is/lEqxOr9vrN4awwK/"
         "WNq/Q9nbmK2Xl5pKc3nJ3zfW9N9ujp8rXiiyUminjI/v/dWbkwcnTk68uUMpV8vNg8VmUdmnvDvWfOd43Z8rvz22Z+zloydf"
         "MMZyY+XGAb9SrLcaY3vmipWGnxurLfnViVLpaLF+3m82pvylYr3Y9CvLQYNztXJ1slUvzhZrv68fqhZnKn4pqGz4lbnjrWrT"
@@ -3114,7 +3384,7 @@ FIXTURES_B64 = {
         "Hv4j/4Ncd1LXkX8CKs+5xtwVuMpdfP7lF/4/tyIqgBNCBAA="
     ),
     "event_page.html": (
-        "H4sIABMlD2sC/+y9e5Mcx3Un+v98ivbIawABdE++HxRB3wEwBEDhJcyAICFrO3qmG5gme7rH3T0AhzIjTGl97RvyvV479kZs"
+        "H4sIANI1EGsC/+y9e5Mcx3Un+v98ivbIawABdE++HxRB3wEwBEDhJcyAICFrO3qmG5gme7rH3T0AhzIjTGl97RvyvV479kZs"
         "KOzVyuGI/WPvjaBlcU2JEh3hTzD4CveT3JOZVZVZ3dWPmq6qmaEgSmJPVVZWVubJ88pzfuftP7j18ObOh4+2avvjg947a2+b"
         "f9V6rf6L6+vDo3VzodNqv7NWe3u0N+wejmvj48PO9fVx55Pxxketly13FdrVNjbe/oMf3Ly1ubP5g7Vat98d32qNW7XrtR+t"
         "jz99NOw8736y/tb67fs7V+n6tfXu6Ean1xoejdbfet7qjTrX1geHnf5mu32/Nfy4Mx5tdw5bw9a40ztOGnw06PZvHg1be63B"
@@ -3882,6 +4152,91 @@ def run_selftest() -> int:
     check("результат: поиск устойчив к перестановке игроков",
           swapped is not None and "1:2" in (swapped or {}).get("score", ""))
 
+    # --- 9. ТАБЛО ПОДСКАЗОК игрового дня (папка «подсказки …»)
+    # 3-й матч: движение с НЕуверенной статистикой (2 из 4 = 50%)
+    victim3_tree = with_quote[2].tree_id
+    v3 = tracker.matches[victim3_tree]
+    v3.main_quote = Quote(f1_line=1.5, f1_price=1.90, f2_line=-1.5, f2_price=1.90,
+                         ts=now_ts())
+    snap3 = MatchSnapshot(
+        tree_id=victim3_tree, event_id=v3.event_id, players=v3.players,
+        tournament=v3.tournament, start_ts=now_ts() + 5400, live=False,
+        event_path=v3.event_path,
+        main_quote=Quote(f1_line=2.5, f1_price=1.95, f2_line=-2.5,
+                         f2_price=1.95, ts=now_ts()))
+    pre4 = dict(pre3)
+    pre4[victim3_tree] = snap3
+    # история для слабой статистики: смена 1.5 → 2.5, 2 покрыли / 2 нет
+    for i in range(4):
+        covered = i % 2 == 0
+        storage.append_history({
+            "ts": now_ts() - 86400 * (i + 1), "tree_id": 910000 + i, "event_id": 0,
+            "players": ["Слабый, С", "Соперник, С"], "tournament": "Тестовый кубок",
+            "kind": "games", "what": "line", "phase": "prematch", "main": True,
+            "old_line": 1.5, "new_line": 2.5, "old_price": 1.90, "new_price": 1.95,
+            "side": "", "f2_line": -2.5, "f2_price": 1.95, "start_ts": None})
+        storage.append_history({
+            "type": "result", "ts": now_ts() - 86400 * (i + 1), "tree_id": 910000 + i,
+            "players": ["Слабый, С", "Соперник, С"], "tournament": "Тестовый кубок",
+            "score": "2:0 (10:5, 10:5)" if covered else "0:2 (5:10, 5:10)",
+            "sets": [2, 0] if covered else [0, 2],
+            "games": [20, 10] if covered else [10, 20],
+            "winner": 1 if covered else 2})
+    analyzer.reload()
+    ch3 = [c for c in tracker.process_listings(pre4, live)
+           if c.what == "line" and c.tree_id == victim3_tree]
+    tracker.commit_changes(ch3)
+    # сегодняшний матч без изменений + матч через 3 дня (не сегодняшний)
+    v4_tree, v5_tree = with_quote[3].tree_id, with_quote[4].tree_id
+    tracker.matches[v4_tree].start_ts = now_ts() + 7200
+    tracker.matches[v5_tree].start_ts = now_ts() + 3 * 86400
+    v2.start_ts = now_ts() + 3600   # victim2 — сегодняшний, с готовой подсказкой
+
+    board = tracker.hints_board()
+    check("табло: в сводке есть все группы матчей",
+          board["ready"] == 1 and board["weak"] == 1 and board["plain"] >= 1
+          and board["total"] == board["ready"] + board["weak"] + board["plain"],
+          f"готовых {board['ready']}, слабых {board['weak']}, "
+          f"без изменений {board['plain']} из {board['total']}")
+    board_path = storage.save_hints_board(board)
+    board_txt = open(board_path, encoding="utf-8").read()
+    check("табло: файл создан в папке подсказок",
+          os.path.basename(os.path.dirname(board_path)) == "подсказки"
+          and os.path.exists(board_path))
+    check("табло: конкретная подсказка называет игрока и кэф",
+          "С КОНКРЕТНОЙ ПОДСКАЗКОЙ (1)" in board_txt
+          and "Бельтран Рубио" in board_txt and "ПОДСКАЗКА" in board_txt
+          and "кэф" in board_txt, board_txt[:80].replace("\n", " "))
+    check("табло: неуверенная статистика — без подсказки, отдельная секция",
+          "ЖДЁМ УВЕРЕННОЙ СТАТИСТИКИ (65% / 35%)" in board_txt
+          and "Ганесан" in board_txt and "неуверенная" in board_txt)
+    check("табло: матчи без изменений форы — компактным списком",
+          "ИЗМЕНЕНИЙ ФОРЫ ПОКА НЕТ" in board_txt and "Андраде да Силва" in board_txt)
+    check("табло: завершённый матч не показывается",
+          "Коболли" not in board_txt, "матч из «результаты/» на табло не попал")
+    check("табло: матчи будущих дней не показываются",
+          "Бикнелл" not in board_txt, "старт через 3 дня — вне игрового дня")
+    check("табло: лайв-матчи помечены «ИДЁТ»", "ИДЁТ" in board_txt)
+
+    # отдельный каталог подсказок (конфиг hints_dir: «подсказки прематч»)
+    custom_dir = os.path.join(tmpdir, "подсказки прематч")
+    storage_pm = Storage(os.path.join(tmpdir, "прематч"), tz, hints_dir=custom_dir)
+    pm_path = storage_pm.save_hints_board(board)
+    check("табло: hints_dir из конфига используется",
+          os.path.dirname(pm_path) == custom_dir and os.path.exists(pm_path))
+
+    # пустой игровой день — файл с пометкой, что матчей нет
+    tmpdir3 = tempfile.mkdtemp(prefix="mbempty_")
+    storage3 = Storage(tmpdir3, tz)
+    tracker3 = Tracker(storage3, Analyzer(storage3, min_samples=3,
+                                          similar_delta=True),
+                       notifier, cfg)
+    empty_board = tracker3.hints_board()
+    empty_path = storage3.save_hints_board(empty_board)
+    empty_txt = open(empty_path, encoding="utf-8").read()
+    check("табло: пустой день — файл с пометкой «матчей нет»",
+          empty_board["total"] == 0 and "Матчей игрового дня сейчас нет" in empty_txt)
+
     # --- счёт
     sets, games = parse_score("2:1 (6:7, 6:3, 7:5)")
     check("счёт: сеты и геймы", sets == (2, 1) and games == (19, 15), f"{sets} {games}")
@@ -3904,6 +4259,9 @@ DEFAULT_CONFIG = {
     "poll_interval_sec": 300,
     "timezone": "Europe/Moscow",
     "data_dir": "data",
+    # папка ТАБЛО ПОДСКАЗОК игрового дня (по умолчанию data/подсказки;
+    # при раздельном запуске задают «подсказки прематч» / «подсказки лайв»)
+    "hints_dir": "",
     # что отслеживать: both (прематч + лайв) | prematch | live
     "track": "both",
     "odds_move_threshold": 0.05,
@@ -3949,7 +4307,8 @@ def load_config(path: str) -> dict:
 
 def build_app(cfg: dict):
     tz = ZoneInfo(cfg.get("timezone", "Europe/Moscow"))
-    storage = Storage(cfg.get("data_dir", "data"), tz)
+    storage = Storage(cfg.get("data_dir", "data"), tz,
+                      hints_dir=str(cfg.get("hints_dir") or "") or None)
     analyzer = Analyzer(
         storage,
         min_samples=cfg.get("analysis", {}).get("min_samples", 3),
@@ -4026,6 +4385,18 @@ def run_cycle(cfg, storage, analyzer, notifier, tracker, client, tz) -> dict:
     except Exception as e:
         notifier.warn(f"  ! результаты недоступны: {e}")
 
+    # ---- ТАБЛО ПОДСКАЗОК игрового дня (папка «подсказки …»)
+    # перезаписывается каждый цикл: только матчи, которые идут сейчас
+    # или стартуют сегодня, — с конкретной подсказкой ≥65% / ≤35%
+    try:
+        board = tracker.hints_board()
+        storage.save_hints_board(board)
+        if board.get("total"):
+            notifier.info(f"  табло подсказок: {board['total']} матчей игрового дня, "
+                          f"с конкретной подсказкой: {board['ready']}")
+    except Exception as e:
+        notifier.warn(f"  ! табло подсказок: {e}")
+
     tracker.cleanup()
     tracker.save()
     dt = time.time() - t0
@@ -4046,9 +4417,13 @@ def cmd_status(cfg):
     print(f"История: {len(moves)} смен линий, {len(results)} результатов")
     today = datetime.now(tz).strftime("%Y-%m-%d")
     import os
-    for d in ("изменения_фор", "результаты"):
+    for d in ("изменения_фор", "результаты", "анализ"):
         p = os.path.join(cfg.get("data_dir", "data"), d, f"{today}.txt")
         print(f"{p}: {'есть' if os.path.exists(p) else '—'}")
+    hints_dir = cfg.get("hints_dir") or os.path.join(
+        cfg.get("data_dir", "data"), "подсказки")
+    p = os.path.join(hints_dir, f"{today}.txt")
+    print(f"{p}: {'есть' if os.path.exists(p) else '—'}")
 
 # ============================================================================
 #  АВТОНОМНАЯ УСТАНОВКА: --setup / --telegram / --uninstall
@@ -4075,10 +4450,12 @@ WantedBy=multi-user.target
 
 
 def prepare_config(cfg: dict) -> dict:
-    """Относительный data_dir считаем от каталога программы, а не от cwd."""
-    dd = cfg.get("data_dir", "data")
-    if dd and not os.path.isabs(dd):
-        cfg["data_dir"] = os.path.join(SCRIPT_DIR, dd)
+    """Относительные каталоги (data_dir, hints_dir) считаем от каталога
+    программы, а не от cwd."""
+    for key in ("data_dir", "hints_dir"):
+        val = cfg.get(key)
+        if val and not os.path.isabs(val):
+            cfg[key] = os.path.join(SCRIPT_DIR, val)
     return cfg
 
 

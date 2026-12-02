@@ -120,6 +120,28 @@ class Analyzer:
                 "covered": covered, "pushes": pushes, "last": last}
 
     # --------------------------------------------------------------- API
+    def _stats_for(self, kind: str, old_l: float, new_l: float,
+                   phase: str, tree_id: int) -> Optional[Dict[str, Any]]:
+        """Похожие ситуации в истории + статистика покрытия новой линии.
+
+        Сначала ищем ТОЧНОЕ совпадение (kind, old, new, phase), при
+        отсутствии — похожие движения (та же величина шага). Сам матч
+        (tree_id) в свою статистику не входит.
+        """
+        out = None
+        key = (kind, old_l, new_l, phase)
+        moves = [m for m in self.exact.get(key, [])
+                 if m.get("tree_id") != tree_id]  # сам себя не считаем
+        if moves:
+            out = {"exact": True, "stats": self._stats(moves, kind, new_l)}
+        elif self.similar_delta:
+            dkey = (kind, round(new_l - old_l, 3), phase)
+            moves = [m for m in self.delta.get(dkey, [])
+                     if m.get("tree_id") != tree_id]
+            if moves:
+                out = {"exact": False, "stats": self._stats(moves, kind, new_l)}
+        return out
+
     def analyze_change(self, change) -> Optional[Dict[str, Any]]:
         """Анализ изменения ЛИНИИ форы. Возвращает {found, hint, level}."""
         if change.what not in ("line", "main_set"):
@@ -129,21 +151,14 @@ class Analyzer:
         if old_l is None or new_l is None:
             return None
         out = None
-        key = (change.kind, old_l, new_l, change.phase)
-        moves = [m for m in self.exact.get(key, [])
-                 if m.get("tree_id") != change.tree_id]  # сам себя не считаем
-        if moves:
-            st = self._stats(moves, change.kind, new_l)
-            out = {"found": True, "exact": True, "stats": st, "kind": change.kind,
-                   "pattern": f"{_fmt_line(old_l)} → {_fmt_line(new_l)}"}
-        elif self.similar_delta:
-            dkey = (change.kind, round(new_l - old_l, 3), change.phase)
-            moves = [m for m in self.delta.get(dkey, [])
-                     if m.get("tree_id") != change.tree_id]
-            if moves:
-                st = self._stats(moves, change.kind, new_l)
-                out = {"found": True, "exact": False, "stats": st, "kind": change.kind,
-                       "pattern": f"Δ={new_l - old_l:+g}"}
+        found = self._stats_for(change.kind, old_l, new_l,
+                                change.phase, change.tree_id)
+        if found:
+            pattern = (f"{_fmt_line(old_l)} → {_fmt_line(new_l)}" if found["exact"]
+                       else f"Δ={new_l - old_l:+g}")
+            out = {"found": True, "exact": found["exact"],
+                   "stats": found["stats"], "kind": change.kind,
+                   "pattern": pattern}
         return out
 
     def hint_lines(self, analysis: Optional[Dict[str, Any]],
@@ -179,7 +194,8 @@ class Analyzer:
             c = st["covered"]
             lines.append(f"  Статистика исходов: новая фора ({kind_ru}) покрыта в "
                          f"{c} из {n} ({pct}%)" + (f", возвратов {st['pushes']}" if st['pushes'] else ""))
-            rec = self._recommend(change, analysis, st, pct, kind_ru)
+            rec = self._recommend(change.to_dict() if change is not None else {},
+                                  st, pct, kind_ru)
             if rec:
                 lines.append("  ПОДСКАЗКА: " + rec)
         elif st["resolved"] > 0:
@@ -189,26 +205,31 @@ class Analyzer:
             lines.append("  Завершённых матчей с таким движением пока нет — данных для % нет")
         return lines
 
-    def _recommend(self, change, analysis: Dict[str, Any], st: Dict[str, Any],
+    def _recommend(self, rec: Dict[str, Any], st: Dict[str, Any],
                    pct: int, kind_ru: str) -> Optional[str]:
         """Конкретная подсказка: какая фора на какого игрока (и кэф) выигрывает
-        в таких ситуациях чаще. Только при уверенной статистике (≥65% или ≤35%)."""
-        if change is None or getattr(change, "new_line", None) is None:
+        в таких ситуациях чаще. Только при уверенной статистике (≥65% или ≤35%).
+
+        rec — запись истории (dict): players, new_line, new_price, f2_line,
+        f2_price (те же поля, что даёт Change.to_dict()).
+        """
+        if not rec or rec.get("new_line") is None:
             return None
-        names = [p.split(",")[0].strip() for p in (change.players or ["?", "?"])]
+        names = [p.split(",")[0].strip() for p in (rec.get("players") or ["?", "?"])]
         p1 = names[0] if names else "?"
         p2 = names[1] if len(names) > 1 else "соперник"
-        new_l = float(change.new_line)
+        new_l = float(rec.get("new_line"))
         n = st["resolved"]
         c = st["covered"]
         lost = n - c - st.get("pushes", 0)
+        new_price = rec.get("new_price")
         if pct >= 65:
-            odds = f" (кэф ~{change.new_price:g})" if change.new_price else ""
+            odds = f" (кэф ~{new_price:g})" if new_price else ""
             return (f"в {c} из {n} ({pct}%) таких случаев ВЫИГРЫВАЛА новая фора "
                     f"{new_l:+g} на {p1}{odds} — {kind_ru}")
         if pct <= 35 and lost > 0:
-            f2_l = getattr(change, "f2_line", None)
-            f2_p = getattr(change, "f2_price", None)
+            f2_l = rec.get("f2_line")
+            f2_p = rec.get("f2_price")
             if f2_l is None:
                 f2_l = -new_l
             odds = f" (кэф ~{f2_p:g})" if f2_p else ""
@@ -216,3 +237,51 @@ class Analyzer:
                     f"фора НЕ проходила — чаще выигрывала фора {float(f2_l):+g} "
                     f"на {p2}{odds} — {kind_ru}")
         return None
+
+    # ------------------------------------------------- табло подсказок
+    def board_hints(self, tree_id: int) -> List[Dict[str, Any]]:
+        """Подсказки «табло» для матча: последний ход каждого рынка + свежая
+        статистика по накопленной истории.
+
+        Для каждого рынка (геймы, сеты) берётся ПОСЛЕДНЯЯ смена линии этого
+        матча и пересчитывается: сколько раз такое уже встречалось и как
+        часто новая фора покрывалась. Возвращает список записей вида
+          {kind, kind_ru, move, status, recommend, ...}
+        status:
+          ready — есть КОНКРЕТНАЯ подсказка (статистика уверенная: ≥65% / ≤35%)
+          weak  — ситуация повторялась, но статистика пока неуверенная
+          none  — похожих ситуаций в истории ещё нет
+        """
+        out: List[Dict[str, Any]] = []
+        last_by_kind: Dict[str, Dict[str, Any]] = {}
+        for mv in sorted(self.match_moves(tree_id), key=lambda m: m.get("ts") or 0):
+            last_by_kind[mv.get("kind") or "games"] = mv
+        for kind in ("games", "sets"):
+            mv = last_by_kind.get(kind)
+            if not mv:
+                continue
+            old_l = _norm_line(mv.get("old_line"))
+            new_l = _norm_line(mv.get("new_line"))
+            if old_l is None or new_l is None:
+                continue
+            kind_ru = "геймы" if kind == "games" else "сеты"
+            entry: Dict[str, Any] = {"kind": kind, "kind_ru": kind_ru, "move": mv,
+                                     "status": "none", "recommend": None, "pct": None}
+            found = self._stats_for(kind, old_l, new_l,
+                                    mv.get("phase") or "prematch", int(tree_id))
+            if not found:
+                out.append(entry)
+                continue
+            st = found["stats"]
+            entry["exact"] = found["exact"]
+            entry["stats"] = st
+            entry["status"] = "weak"
+            if st["resolved"] >= self.min_samples:
+                pct = round(100.0 * st["covered"] / st["resolved"])
+                entry["pct"] = pct
+                rec = self._recommend(mv, st, pct, kind_ru)
+                if rec:
+                    entry["recommend"] = rec
+                    entry["status"] = "ready"
+            out.append(entry)
+        return out

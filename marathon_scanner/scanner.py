@@ -36,6 +36,9 @@ DEFAULT_CONFIG = {
     "poll_interval_sec": 300,
     "timezone": "Europe/Moscow",
     "data_dir": "data",
+    # папка ТАБЛО ПОДСКАЗОК игрового дня (по умолчанию data/подсказки;
+    # при раздельном запуске задают «подсказки прематч» / «подсказки лайв»)
+    "hints_dir": "",
     # что отслеживать: both (прематч + лайв) | prematch | live
     "track": "both",
     "odds_move_threshold": 0.05,
@@ -81,7 +84,8 @@ def load_config(path: str) -> dict:
 
 def build_app(cfg: dict):
     tz = ZoneInfo(cfg.get("timezone", "Europe/Moscow"))
-    storage = Storage(cfg.get("data_dir", "data"), tz)
+    storage = Storage(cfg.get("data_dir", "data"), tz,
+                      hints_dir=str(cfg.get("hints_dir") or "") or None)
     analyzer = Analyzer(
         storage,
         min_samples=cfg.get("analysis", {}).get("min_samples", 3),
@@ -158,6 +162,18 @@ def run_cycle(cfg, storage, analyzer, notifier, tracker, client, tz) -> dict:
     except Exception as e:
         notifier.warn(f"  ! результаты недоступны: {e}")
 
+    # ---- ТАБЛО ПОДСКАЗОК игрового дня (папка «подсказки …»)
+    # перезаписывается каждый цикл: только матчи, которые идут сейчас
+    # или стартуют сегодня, — с конкретной подсказкой ≥65% / ≤35%
+    try:
+        board = tracker.hints_board()
+        storage.save_hints_board(board)
+        if board.get("total"):
+            notifier.info(f"  табло подсказок: {board['total']} матчей игрового дня, "
+                          f"с конкретной подсказкой: {board['ready']}")
+    except Exception as e:
+        notifier.warn(f"  ! табло подсказок: {e}")
+
     tracker.cleanup()
     tracker.save()
     dt = time.time() - t0
@@ -178,9 +194,13 @@ def cmd_status(cfg):
     print(f"История: {len(moves)} смен линий, {len(results)} результатов")
     today = datetime.now(tz).strftime("%Y-%m-%d")
     import os
-    for d in ("изменения_фор", "результаты"):
+    for d in ("изменения_фор", "результаты", "анализ"):
         p = os.path.join(cfg.get("data_dir", "data"), d, f"{today}.txt")
         print(f"{p}: {'есть' if os.path.exists(p) else '—'}")
+    hints_dir = cfg.get("hints_dir") or os.path.join(
+        cfg.get("data_dir", "data"), "подсказки")
+    p = os.path.join(hints_dir, f"{today}.txt")
+    print(f"{p}: {'есть' if os.path.exists(p) else '—'}")
 
 
 def main():
