@@ -12,8 +12,12 @@
 Нужен только Python 3.9+ — внешних пакетов НЕТ, pip install не требуется.
 
 КОМАНДЫ:
-    python3 marathon_scanner.py --selftest           офлайн-проверка (46 тестов)
+    python3 marathon_scanner.py --selftest           офлайн-проверка (49 тестов)
     python3 marathon_scanner.py --once               один цикл сканирования
+    python3 marathon_scanner.py --hints-only         обновить ТОЛЬКО табло
+                                                     подсказок (лёгкий запуск:
+                                                     один опрос линии, без
+                                                     записи истории и состояний)
     python3 marathon_scanner.py                       вечный цикл (Ctrl+C — стоп)
     python3 marathon_scanner.py --status              сводка по состоянию
     sudo python3 marathon_scanner.py --setup          установить службу + автозапуск
@@ -4237,6 +4241,52 @@ def run_selftest() -> int:
     check("табло: пустой день — файл с пометкой «матчей нет»",
           empty_board["total"] == 0 and "Матчей игрового дня сейчас нет" in empty_txt)
 
+    # --- 10. режим --hints-only: табло обновляется, данные НЕ пишутся
+    # «свежая линия» = снимки текущего состояния: изменения не фиксируются,
+    # а состав табло обязан совпасть с табло из секции 9
+    class _HintsFakeClient:
+        def __init__(self, pre: dict, live: dict):
+            self._pre, self._live = pre, live
+        def fetch_prematch(self):
+            return dict(self._pre)
+        def fetch_live(self):
+            return dict(self._live)
+
+    fresh_pre = {tid: st for tid, st in tracker.matches.items()
+                 if st.phase == "prematch"}
+    fresh_live = {tid: st for tid, st in tracker.matches.items()
+                  if st.phase == "live"}
+    tracker.save()                       # зафиксировать состояние на диске
+
+    def _data_bytes() -> bytes:
+        """Все файлы данных, КРОМЕ табло подсказок (его как раз меняют)."""
+        hints_abs = os.path.join(tmpdir, "подсказки")
+        chunks = []
+        for root, dirs, files in os.walk(tmpdir):
+            dirs[:] = [d for d in dirs if os.path.join(root, d) != hints_abs]
+            for fn in sorted(files):
+                p = os.path.join(root, fn)
+                with open(p, "rb") as f:
+                    chunks.append(os.path.relpath(p, tmpdir).encode()
+                                  + b":" + f.read() + b"\n")
+        return b"".join(chunks)
+
+    before = _data_bytes()
+    hist_before = open(os.path.join(tmpdir, "history.jsonl"), "rb").read()
+    summary = run_hints_refresh(cfg, storage, analyzer, notifier, tracker,
+                                _HintsFakeClient(fresh_pre, fresh_live), tz)
+    check("hints-only: сводка та же, что на табло (матчи и подсказки)",
+          summary["total"] == board["total"] and summary["ready"] == board["ready"],
+          f"матчей {summary['total']} из {board['total']}, "
+          f"с подсказкой {summary['ready']} из {board['ready']}")
+    board_txt2 = open(board_path, encoding="utf-8").read()
+    check("hints-only: табло перезаписано — подсказка на месте",
+          "С КОНКРЕТНОЙ ПОДСКАЗКОЙ" in board_txt2
+          and "Бельтран Рубио" in board_txt2 and "Обновлено" in board_txt2)
+    check("hints-only: история, состояние и дневные файлы не тронуты",
+          open(os.path.join(tmpdir, "history.jsonl"), "rb").read() == hist_before
+          and _data_bytes() == before)
+
     # --- счёт
     sets, games = parse_score("2:1 (6:7, 6:3, 7:5)")
     check("счёт: сеты и геймы", sets == (2, 1) and games == (19, 15), f"{sets} {games}")
@@ -4325,6 +4375,60 @@ def build_app(cfg: dict):
     tracker = Tracker(storage, analyzer, notifier, cfg)
     client = MarathonClient(cfg)
     return storage, analyzer, notifier, tracker, client, tz
+
+
+def run_hints_refresh(cfg, storage, analyzer, notifier, tracker, client,
+                      tz) -> dict:
+    """Лёгкое обновление ТАБЛО ПОДСКАЗОК (режим --hints-only).
+
+    Один опрос линии и перезапись табло игрового дня с актуальными форами,
+    счётом и подсказками. История (history.jsonl), дневные файлы, результаты
+    и state.json НЕ трогаются — их пишут основные прематч/лайв циклы,
+    поэтому параллельные запуски не конфликтуют по файлам: меняются
+    только файлы табло в «подсказки …». Если линия не получена (сайт
+    недоступен), табло строится из сохранённого состояния.
+    """
+    t0 = time.time()
+    now = datetime.now(tz)
+    notifier.info(f"▸ Табло подсказок {now.strftime('%d.%m.%Y %H:%M:%S')} "
+                  "— опрашиваю линию…")
+    track = str(cfg.get("track", "both")).strip().lower()
+    if track not in ("prematch", "live", "both"):
+        track = "both"
+    pre: Dict[int, Any] = {}
+    live: Dict[int, Any] = {}
+    ok_pre = ok_live = False
+    if track != "live":
+        try:
+            pre = client.fetch_prematch()
+            ok_pre = True
+            notifier.info(f"  прематч: {len(pre)} матчей")
+        except Exception as e:
+            notifier.warn(f"  ! прематч недоступен: {e}")
+    if track != "prematch":
+        try:
+            live = client.fetch_live()
+            ok_live = True
+            notifier.info(f"  лайв:    {len(live)} матчей")
+        except Exception as e:
+            notifier.warn(f"  ! лайв недоступен: {e}")
+    # обновляем известные матчи свежей линией; изменения НЕ фиксируем
+    # (их запишет очередной основной цикл) и state.json не сохраняем.
+    if (track != "live" and not ok_pre) or (track != "prematch" and not ok_live):
+        notifier.warn("  ! линия не получена — табло строю из сохранённого состояния")
+    else:
+        try:
+            tracker.process_listings(pre, live)
+        except Exception as e:
+            notifier.warn(f"  ! обновление состояний не удалось: {e}")
+    board = tracker.hints_board()
+    path = storage.save_hints_board(board)
+    notifier.info(f"▾ Табло подсказок обновлено за {time.time() - t0:.1f} с")
+    notifier.info(f"  табло: {path}")
+    notifier.info(f"  матчей игрового дня: {board.get('total', 0)}"
+                  f" | с конкретной подсказкой: {board.get('ready', 0)}")
+    return {"prematch": len(pre), "live": len(live),
+            "total": board.get("total", 0), "ready": board.get("ready", 0)}
 
 
 def run_cycle(cfg, storage, analyzer, notifier, tracker, client, tz) -> dict:
@@ -4635,6 +4739,7 @@ def main():
         epilog="примеры:\n"
                "  python3 marathon_scanner.py --selftest    офлайн-проверка\n"
                "  python3 marathon_scanner.py --once        один цикл\n"
+               "  python3 marathon_scanner.py --hints-only   обновить табло подсказок\n"
                "  sudo python3 marathon_scanner.py --setup   установить службу\n"
                "  python3 marathon_scanner.py --telegram <ТОКЕН> <CHAT_ID>\n",
         formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -4643,6 +4748,9 @@ def main():
     ap.add_argument("--data-dir", default=None,
                     help="каталог данных (по умолчанию <каталог скрипта>/data)")
     ap.add_argument("--once", action="store_true", help="один цикл и выход")
+    ap.add_argument("--hints-only", action="store_true",
+                    help="обновить только табло подсказок (один опрос линии, "
+                         "без записи истории, дневных файлов и состояний)")
     ap.add_argument("--cycles", type=int, default=0, help="сколько циклов выполнить")
     ap.add_argument("--status", action="store_true", help="показать состояние и выйти")
     ap.add_argument("--test-telegram", action="store_true",
@@ -4696,6 +4804,11 @@ def main():
         return 0
 
     storage, analyzer, notifier, tracker, client, tz = build_app(cfg)
+
+    if args.hints_only:
+        # лёгкий режим: перезаписать только табло подсказок (см. run_hints_refresh)
+        run_hints_refresh(cfg, storage, analyzer, notifier, tracker, client, tz)
+        return 0
 
     if args.test_telegram:
         ok = notifier.tg.send_info("✅ Сканер фор Marathonbet: тестовое сообщение — "
