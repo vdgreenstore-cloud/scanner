@@ -4,6 +4,7 @@
   "poll_interval_sec": 30,
   "timezone": "Europe/Moscow",
   "data_dir": "../data/лайв",
+  "hints_dir": "../data/подсказки лайв",
   "track": "live",
 
   "odds_move_threshold": 0.05,

@@ -4,6 +4,7 @@
   "poll_interval_sec": 1800,
   "timezone": "Europe/Moscow",
   "data_dir": "../data/прематч",
+  "hints_dir": "../data/подсказки прематч",
   "track": "prematch",
 
   "odds_move_threshold": 0.05,

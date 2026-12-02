@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 
 import mbapi
@@ -363,7 +364,7 @@ class Tracker:
                     now - (st.result.get("resolved_ts") or now) > self.keep_finished_days * 86400:
                 del self.matches[tree_id]
 
-    # -------------------------------------------------- выбор матчей для дет. скана
+    # ------------------------------------------- выбор матчей для дет. скана
     def pick_for_detail(self, limit: int) -> List[MatchState]:
         """Приоритет: лайв -> старт в ближайшие часы -> ещё не проверяли -> самые давно."""
         now = now_ts()
@@ -383,6 +384,163 @@ class Tracker:
 
         cand.sort(key=rank)
         return cand[:limit]
+
+    # --------------------------------------- табло подсказок игрового дня
+    def board_matches(self) -> List[MatchState]:
+        """Матчи ИГРОВОГО ДНЯ для табло подсказок.
+
+        Показываются ТОЛЬКО матчи, которые уже идут (live) или стартуют
+        сегодня (прематч на текущие сутки). Завершённые и матчи будущих
+        дней на табло не попадают.
+        """
+        now = now_ts()
+        day0 = datetime.fromtimestamp(now, self.storage.tz).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        day1 = day0 + timedelta(days=1)
+        t0, t1 = int(day0.timestamp()), int(day1.timestamp())
+        board = []
+        for st in self.matches.values():
+            if st.phase == "live":
+                board.append(st)                # уже идёт
+            elif st.phase == "prematch" and st.start_ts and t0 <= st.start_ts < t1:
+                board.append(st)                # стартует сегодня
+        board.sort(key=lambda s: (0 if s.phase == "live" else 1,
+                                   s.start_ts or 0, s.tree_id))
+        return board
+
+    def hints_board(self) -> Dict[str, Any]:
+        """Собрать ТАБЛО ПОДСКАЗОК: матчи, которые идут сейчас или стартуют
+        сегодня, — по каждому КОНКРЕТНАЯ подсказка при уверенной статистике
+        (≥65% / ≤35%: какая фора на какого игрока и с каким кэфом чаще
+        выигрывала в таких же случаях).
+
+        Возвращает {label, lines, total, ready, weak, plain, ts} для записи
+        в папку «подсказки …» (файл перезаписывается каждый цикл).
+        """
+        now = now_ts()
+        track = str(self.config.get("track", "both")).strip().lower()
+        label = {"prematch": "ПРЕМАТЧ", "live": "ЛАЙВ"}.get(track, "ПРЕМАТЧ + ЛАЙВ")
+        ready: List[MatchState] = []
+        weak: List[MatchState] = []
+        plain: List[MatchState] = []
+        lines_ready: List[str] = []
+        lines_weak: List[str] = []
+        lines_plain: List[str] = []
+        for st in self.board_matches():
+            hints = self.analyzer.board_hints(st.tree_id)
+            if any(h.get("status") == "ready" for h in hints):
+                ready.append(st)
+                lines_ready.extend(self._board_block(st, hints))
+            elif hints:
+                weak.append(st)
+                lines_weak.extend(self._board_block(st, hints))
+            else:
+                plain.append(st)
+                lines_plain.append(self._board_oneliner(st))
+        lines: List[str] = []
+        if lines_ready:
+            lines.append(self._board_section("С КОНКРЕТНОЙ ПОДСКАЗКОЙ", len(ready)))
+            lines.append("")
+            lines.extend(lines_ready)
+        if lines_weak:
+            if lines:
+                lines.append("")
+            lines.append(self._board_section("ЖДЁМ УВЕРЕННОЙ СТАТИСТИКИ (65% / 35%)",
+                                             len(weak)))
+            lines.append("")
+            lines.extend(lines_weak)
+        if lines_plain:
+            if lines:
+                lines.append("")
+            lines.append(self._board_section("ИЗМЕНЕНИЙ ФОРЫ ПОКА НЕТ", len(plain)))
+            lines.append("")
+            lines.extend(lines_plain)
+        if not lines:
+            lines.append("Матчей игрового дня сейчас нет: идущих нет, "
+                         "стартующих сегодня тоже")
+        return {"label": label, "lines": lines, "ts": now,
+                "total": len(ready) + len(weak) + len(plain),
+                "ready": len(ready), "weak": len(weak), "plain": len(plain)}
+
+    @staticmethod
+    def _board_section(title: str, n: int) -> str:
+        txt = f"── {title} ({n}) "
+        return txt + "─" * max(3, 78 - len(txt) - 1)
+
+    def _board_head(self, st: MatchState) -> str:
+        """Первая строка блока матча на табло: статус + время + игроки."""
+        vs = " — ".join(p.split(",")[0].strip()
+                        for p in (st.players or ["?", "?"]))
+        if st.phase == "live":
+            score = f", счёт {st.live_score}" if st.live_score else ""
+            return f"▸ ИДЁТ{score}: {vs}"
+        hm = datetime.fromtimestamp(
+            st.start_ts or now_ts(), self.storage.tz).strftime("%H:%M")
+        return f"▸ старт {hm} МСК: {vs}"
+
+    def _board_oneliner(self, st: MatchState) -> str:
+        head = self._board_head(st)[2:]           # без «▸ »
+        tour = f" — {st.tournament}" if st.tournament else ""
+        return f"  • {head}{tour}"
+
+    def _board_block(self, st: MatchState,
+                     hints: List[Dict[str, Any]]) -> List[str]:
+        """Блок матча на табло: матчи + текущие форы + ситуация + подсказка."""
+        out = [self._board_head(st)]
+        if st.tournament:
+            out.append(f"  {st.tournament}")
+        q = st.main_quote
+        if not q.is_empty():
+            parts = []
+            if q.f1_line is not None:
+                kef = f" (кэф {q.f1_price:g})" if q.f1_price is not None else ""
+                parts.append(f"Ф1 {q.f1_line:+g}{kef}")
+            if q.f2_line is not None:
+                kef = f" (кэф {q.f2_price:g})" if q.f2_price is not None else ""
+                parts.append(f"Ф2 {q.f2_line:+g}{kef}")
+            if parts:
+                out.append("  Текущая фора (геймы): " + " / ".join(parts))
+        mset = mbapi.main_set_line(st.ladder or {})
+        if mset:
+            line_s, cell = mset
+            kef = f" (кэф {cell.get('h'):g})" if cell.get("h") else ""
+            out.append(f"  Текущая фора (сеты): {float(line_s):+g}{kef}")
+        for h in hints:
+            out.extend(self._board_hint_lines(h))
+        return out
+
+    def _board_hint_lines(self, h: Dict[str, Any]) -> List[str]:
+        """Ситуация по одному рынку + статистика + конкретная подсказка."""
+        mv = h.get("move") or {}
+        t = self.storage.time_str(mv.get("ts") or 0)
+        old_l, new_l = mv.get("old_line"), mv.get("new_line")
+        op, np_ = mv.get("old_price"), mv.get("new_price")
+        move_desc = (f"{old_l:+g} → {new_l:+g}" if old_l is not None
+                     else f"{new_l:+g}")
+        kef = f" (кэф {op:g} → {np_:g})" if op is not None and np_ is not None else ""
+        lines = [f"  Ситуация [{t}] ({h.get('kind_ru', '')}): {move_desc}{kef}"]
+        if h.get("status") == "none" or "stats" not in h:
+            lines.append("    похожих ситуаций в истории пока нет — статистике взяться неоткуда")
+            return lines
+        st = h["stats"]
+        pat = "" if h.get("exact") else " (похожие движения)"
+        if st["resolved"]:
+            cov = f", возвратов {st['pushes']}" if st["pushes"] else ""
+            pct = round(100.0 * st["covered"] / st["resolved"])
+            lines.append(f"    уже было {st['total']} раз{pat}: новая фора покрыта "
+                         f"{st['covered']} из {st['resolved']} завершённых "
+                         f"({pct}%){cov}")
+        else:
+            lines.append(f"    уже было {st['total']} раз{pat}, но завершённых "
+                         f"матчей нет — статистики ещё нет")
+        if h.get("status") == "ready" and h.get("recommend"):
+            lines.append(f"  ➤ ПОДСКАЗКА: {h['recommend']}")
+        elif st["resolved"] < self.analyzer.min_samples:
+            lines.append(f"    исходов пока мало ({st['resolved']} < "
+                         f"{self.analyzer.min_samples}) — ждём ещё исходов")
+        else:
+            lines.append("    статистика неуверенная (вне 65% / 35%) — подсказки нет")
+        return lines
 
     def save(self):
         self.storage.save_state(self.matches)

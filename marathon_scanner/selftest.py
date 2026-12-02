@@ -266,6 +266,91 @@ def main() -> int:
     check("результат: поиск устойчив к перестановке игроков",
           swapped is not None and "1:2" in (swapped or {}).get("score", ""))
 
+    # --- 9. ТАБЛО ПОДСКАЗОК игрового дня (папка «подсказки …»)
+    # 3-й матч: движение с НЕуверенной статистикой (2 из 4 = 50%)
+    victim3_tree = with_quote[2].tree_id
+    v3 = tracker.matches[victim3_tree]
+    v3.main_quote = Quote(f1_line=1.5, f1_price=1.90, f2_line=-1.5, f2_price=1.90,
+                         ts=now_ts())
+    snap3 = MatchSnapshot(
+        tree_id=victim3_tree, event_id=v3.event_id, players=v3.players,
+        tournament=v3.tournament, start_ts=now_ts() + 5400, live=False,
+        event_path=v3.event_path,
+        main_quote=Quote(f1_line=2.5, f1_price=1.95, f2_line=-2.5,
+                         f2_price=1.95, ts=now_ts()))
+    pre4 = dict(pre3)
+    pre4[victim3_tree] = snap3
+    # история для слабой статистики: смена 1.5 → 2.5, 2 покрыли / 2 нет
+    for i in range(4):
+        covered = i % 2 == 0
+        storage.append_history({
+            "ts": now_ts() - 86400 * (i + 1), "tree_id": 910000 + i, "event_id": 0,
+            "players": ["Слабый, С", "Соперник, С"], "tournament": "Тестовый кубок",
+            "kind": "games", "what": "line", "phase": "prematch", "main": True,
+            "old_line": 1.5, "new_line": 2.5, "old_price": 1.90, "new_price": 1.95,
+            "side": "", "f2_line": -2.5, "f2_price": 1.95, "start_ts": None})
+        storage.append_history({
+            "type": "result", "ts": now_ts() - 86400 * (i + 1), "tree_id": 910000 + i,
+            "players": ["Слабый, С", "Соперник, С"], "tournament": "Тестовый кубок",
+            "score": "2:0 (10:5, 10:5)" if covered else "0:2 (5:10, 5:10)",
+            "sets": [2, 0] if covered else [0, 2],
+            "games": [20, 10] if covered else [10, 20],
+            "winner": 1 if covered else 2})
+    analyzer.reload()
+    ch3 = [c for c in tracker.process_listings(pre4, live)
+           if c.what == "line" and c.tree_id == victim3_tree]
+    tracker.commit_changes(ch3)
+    # сегодняшний матч без изменений + матч через 3 дня (не сегодняшний)
+    v4_tree, v5_tree = with_quote[3].tree_id, with_quote[4].tree_id
+    tracker.matches[v4_tree].start_ts = now_ts() + 7200
+    tracker.matches[v5_tree].start_ts = now_ts() + 3 * 86400
+    v2.start_ts = now_ts() + 3600   # victim2 — сегодняшний, с готовой подсказкой
+
+    board = tracker.hints_board()
+    check("табло: в сводке есть все группы матчей",
+          board["ready"] == 1 and board["weak"] == 1 and board["plain"] >= 1
+          and board["total"] == board["ready"] + board["weak"] + board["plain"],
+          f"готовых {board['ready']}, слабых {board['weak']}, "
+          f"без изменений {board['plain']} из {board['total']}")
+    board_path = storage.save_hints_board(board)
+    board_txt = open(board_path, encoding="utf-8").read()
+    check("табло: файл создан в папке подсказок",
+          os.path.basename(os.path.dirname(board_path)) == "подсказки"
+          and os.path.exists(board_path))
+    check("табло: конкретная подсказка называет игрока и кэф",
+          "С КОНКРЕТНОЙ ПОДСКАЗКОЙ (1)" in board_txt
+          and "Бельтран Рубио" in board_txt and "ПОДСКАЗКА" in board_txt
+          and "кэф" in board_txt, board_txt[:80].replace("\n", " "))
+    check("табло: неуверенная статистика — без подсказки, отдельная секция",
+          "ЖДЁМ УВЕРЕННОЙ СТАТИСТИКИ (65% / 35%)" in board_txt
+          and "Ганесан" in board_txt and "неуверенная" in board_txt)
+    check("табло: матчи без изменений форы — компактным списком",
+          "ИЗМЕНЕНИЙ ФОРЫ ПОКА НЕТ" in board_txt and "Андраде да Силва" in board_txt)
+    check("табло: завершённый матч не показывается",
+          "Коболли" not in board_txt, "матч из «результаты/» на табло не попал")
+    check("табло: матчи будущих дней не показываются",
+          "Бикнелл" not in board_txt, "старт через 3 дня — вне игрового дня")
+    check("табло: лайв-матчи помечены «ИДЁТ»", "ИДЁТ" in board_txt)
+
+    # отдельный каталог подсказок (конфиг hints_dir: «подсказки прематч»)
+    custom_dir = os.path.join(tmpdir, "подсказки прематч")
+    storage_pm = Storage(os.path.join(tmpdir, "прематч"), tz, hints_dir=custom_dir)
+    pm_path = storage_pm.save_hints_board(board)
+    check("табло: hints_dir из конфига используется",
+          os.path.dirname(pm_path) == custom_dir and os.path.exists(pm_path))
+
+    # пустой игровой день — файл с пометкой, что матчей нет
+    tmpdir3 = tempfile.mkdtemp(prefix="mbempty_")
+    storage3 = Storage(tmpdir3, tz)
+    tracker3 = Tracker(storage3, Analyzer(storage3, min_samples=3,
+                                          similar_delta=True),
+                       notifier, cfg)
+    empty_board = tracker3.hints_board()
+    empty_path = storage3.save_hints_board(empty_board)
+    empty_txt = open(empty_path, encoding="utf-8").read()
+    check("табло: пустой день — файл с пометкой «матчей нет»",
+          empty_board["total"] == 0 and "Матчей игрового дня сейчас нет" in empty_txt)
+
     # --- счёт
     sets, games = mbapi.parse_score("2:1 (6:7, 6:3, 7:5)")
     check("счёт: сеты и геймы", sets == (2, 1) and games == (19, 15), f"{sets} {games}")

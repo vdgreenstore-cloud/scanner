@@ -10,6 +10,12 @@
     анализ/2026-11-29.txt            — дневной файл ИТОГОВОГО АНАЛИЗА:
                                       результат матча + исход каждого
                                       движения форы (какая фора выиграла)
+    подсказки/2026-11-29.txt         — ТАБЛО ПОДСКАЗОК игрового дня: только
+                                      матчи, которые идут сейчас или стартуют
+                                      сегодня; перезаписывается каждый цикл
+                                      (в прематч- и лайв-режимах каталог
+                                      задаётся конфигом hints_dir — напр.
+                                      «подсказки прематч» и «подсказки лайв»)
 """
 from __future__ import annotations
 
@@ -24,6 +30,7 @@ from model import Change, MatchState
 CHANGE_DIR = "изменения_фор"
 RESULT_DIR = "результаты"
 ANALYSIS_DIR = "анализ"              # итоговый анализ по каждому матчу
+HINTS_DIR = "подсказки"               # табло подсказок игрового дня
 COLLAPSE_FILE = "collapse.json"   # реестр последних записей (для схлопывания ×N)
 
 WHAT_RU = {
@@ -42,15 +49,19 @@ def _g(v) -> str:
 
 
 class Storage:
-    def __init__(self, data_dir: str, tz):
+    def __init__(self, data_dir: str, tz, hints_dir: Optional[str] = None):
         self.data_dir = data_dir
         self.tz = tz
         self.changes_dir = os.path.join(data_dir, CHANGE_DIR)
         self.results_dir = os.path.join(data_dir, RESULT_DIR)
         self.analysis_dir = os.path.join(data_dir, ANALYSIS_DIR)
+        # табло подсказок игрового дня (по умолчанию — внутри data_dir;
+        # для раздельного прематч/лайв запуска задаётся конфигом hints_dir)
+        self.hints_dir = hints_dir or os.path.join(data_dir, HINTS_DIR)
         os.makedirs(self.changes_dir, exist_ok=True)
         os.makedirs(self.results_dir, exist_ok=True)
         os.makedirs(self.analysis_dir, exist_ok=True)
+        os.makedirs(self.hints_dir, exist_ok=True)
         self.history_path = os.path.join(data_dir, "history.jsonl")
         self.state_path = os.path.join(data_dir, "state.json")
         self.collapse_path = os.path.join(data_dir, COLLAPSE_FILE)
@@ -291,3 +302,35 @@ class Storage:
             lines.append("  Движений форы за матч не зафиксировано")
         with open(path, "a", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
+
+    # --------------------------------------------- ТАБЛО ПОДСКАЗОК (игровой день)
+    def save_hints_board(self, board: Dict[str, Any]) -> str:
+        """Перезаписать ТАБЛО ПОДСКАЗОК на сегодня (папка «подсказки …»).
+
+        Это живое табло: файл на текущий день перезаписывается каждый
+        цикл и содержит ТОЛЬКО матчи игрового дня — те, что уже идут
+        (лайв) или стартуют сегодня. Завершённые и будущие дни на табло
+        не попадают; их итоги — в «результаты/» и «анализ/».
+        Возвращает путь к записанному файлу.
+        """
+        ts = int(board.get("ts") or __import__("time").time())
+        day = self.day_str(ts)
+        path = os.path.join(self.hints_dir, f"{day}.txt")
+        head = [
+            "=" * 78,
+            f"  ПОДСКАЗКИ — {board.get('label', '')} — ТЕННИС (Marathonbet) — "
+            f"{self.day_ru(ts)}",
+            "  Только матчи игрового дня: идут сейчас или стартуют сегодня",
+            f"  Обновлено: {self.day_ru(ts)} {self.time_str(ts)} МСК"
+            f" | матчей: {board.get('total', 0)}"
+            f" | с конкретной подсказкой: {board.get('ready', 0)}",
+            "=" * 78,
+        ]
+        body_lines = board.get("lines") or []
+        body = "\n".join(head + [""] + body_lines).rstrip("\n") + "\n"
+        d = self.hints_dir
+        fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(body)
+        os.replace(tmp, path)
+        return path
