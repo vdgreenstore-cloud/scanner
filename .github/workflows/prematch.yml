@@ -1,18 +1,36 @@
 name: prematch
 
 # ============================================================================
-#  ПРЕМАТЧ-СКАНЕР: один цикл каждые 30 минут.
-#  Данные — в ветке data: каталог data/прематч/ (свои дневные файлы
-#  и СВОЯ история для подсказок) и каталог data/подсказки прематч/
-#  (табло подсказок игрового дня: только матчи, которые идут сейчас
-#  или стартуют сегодня).
-#  Конфиг — marathon_scanner/config_prematch.json (в основной ветке).
+#  ПРЕМАТЧ-СКАНЕР: цикл каждые 30 МИНУТ — непрерывной серией.
+#
+#  Почему серией: расписание GitHub Actions сильно запаздывает (замерено:
+#  вместо 30 минут — до 2–2,5 часа), поэтому «один цикл за запуск» не годится.
+#  Один запуск = длинная СЕРИЯ 30-минутных циклов (по умолчанию 10 ≈ 5 часов),
+#  и пока серия идёт, плановые запуски встают в очередь (concurrency:
+#  prematch-cycle; в очереди живёт один ожидаемый запуск). Когда серия
+#  заканчивается — ожидаемый запуск стартует сразу, цепочка продолжается:
+#  прематч-данные обновляются каждые 30 минут круглосуточно.
+#
+#  Каждый цикл: влить свежий код из main, прематч-листинг, лестницы фор
+#  (до 40 страниц матчей), результаты закончившихся матчей, коммит в ветку
+#  data (каталог data/прематч/ — дневные файлы, история, состояние — и табло
+#  data/подсказки прематч/). Конфиг — marathon_scanner/config_prematch.json
+#  (в основной ветке).
+#
+#  Ручной запуск: Actions → prematch → Run workflow (можно задать число
+#  30-минутных циклов). После правок кода просто запустите ещё раз —
+#  серия и так вливает свежий main на каждом цикле.
 # ============================================================================
 
 on:
   schedule:
-    - cron: "*/30 * * * *"   # каждые 30 минут (время UTC)
-  workflow_dispatch:          # ручной запуск: Actions → prematch → Run workflow
+    - cron: "*/30 * * * *"   # каждые 30 минут (UTC) — продолжение цепочки серий
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "сколько 30-минутных циклов сделать (по умолчанию 10 ≈ 5 часов)"
+        required: false
+        default: "10"
 
 concurrency:
   group: prematch-cycle
@@ -24,53 +42,82 @@ permissions:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 350   # чуть меньше 6-часового лимита одного задания
     steps:
       - name: Забрать код и данные (ветка data)
         uses: actions/checkout@v5
         with:
           ref: data
-          fetch-depth: 0     # полная история — нужен merge из main
-
-      - name: Влить свежий код из main
-        run: |
-          git config user.name "scanner-bot"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch origin main
-          git merge --no-edit origin/main || {
-            git merge --abort 2>/dev/null || true
-            echo "::warning::не удалось влить main — работаю на прежнем коде"
-          }
+          fetch-depth: 0     # полная история — нужен merge из main и из data
 
       - name: Офлайн-проверка (49 тестов, только при ручном запуске)
         if: github.event_name == 'workflow_dispatch'
         run: python3 marathon_scanner_standalone/marathon_scanner.py --selftest | tail -3
 
-      - name: Цикл сканирования (прематч)
+      - name: Серия 30-минутных циклов (прематч)
+        env:
+          ITER: ${{ github.event.inputs.iterations || '10' }}
         run: |
-          cd marathon_scanner_standalone
           set -o pipefail
-          python3 marathon_scanner.py \
-            --config ../marathon_scanner/config_prematch.json \
-            --cycles 1 2>&1 | tee cycle.log
-          if grep -qE "прематч: 0 матчей|прематч недоступен" cycle.log; then
-            echo "::warning::прематч-линия marathonbet.ru не отдала матчей"
-          fi
+          case "$ITER" in ''|*[!0-9]*) ITER=10;; esac
+          [ "$ITER" -gt 11 ] && ITER=11
+          [ "$ITER" -lt 1 ] && ITER=1
 
-      - name: Сохранить данные в ветку data
-        if: always()
-        run: |
-          git add -A data/ 2>/dev/null || true
-          if ! git diff --cached --quiet; then
-            git commit -m "прематч: $(date -u '+%Y-%m-%d %H:%M') UTC"
-          fi
-          git push origin HEAD:data || {
-            git pull --rebase origin data && git push origin HEAD:data
-          } || {
-            # hints-серия могла изменить тот же файл табло — забираем её данные,
-            # но СВОЮ (свежую) версию табло оставляем
-            git rebase --abort 2>/dev/null || true
-            git merge --abort 2>/dev/null || true
-            git fetch origin data
-            git merge -X ours FETCH_HEAD --no-edit && git push origin HEAD:data
+          git config user.name "scanner-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          SCAN="$GITHUB_WORKSPACE/marathon_scanner_standalone/marathon_scanner.py"
+          CONF="$GITHUB_WORKSPACE/marathon_scanner/config_prematch.json"
+
+          sync_code() {
+            # свежий код из main — подхватывается на каждом цикле (дерево чистое)
+            git fetch origin main
+            git merge --no-edit origin/main || {
+              git merge --abort 2>/dev/null || true
+              echo "::warning::не удалось влить main — работаю на прежнем коде"
+            }
           }
+          save_data() {
+            git add -A data/ 2>/dev/null || true
+            if ! git diff --cached --quiet; then
+              git commit -m "прематч: $(date -u '+%Y-%m-%d %H:%M') UTC"
+            fi
+            # свежая ветка data: лайв и подсказки коммитят параллельно; их данные
+            # забираем, при конфликте табло оставляем СВОЮ (свежую) версию
+            git fetch origin data
+            git merge -X ours --no-edit FETCH_HEAD || {
+              git merge --abort 2>/dev/null || true
+            }
+            git push origin HEAD:data || {
+              git pull --rebase origin data && git push origin HEAD:data
+            } || {
+              # параллельная серия могла изменить тот же файл табло — забираем
+              # её данные, но СВОЮ (свежую) версию табло оставляем
+              git rebase --abort 2>/dev/null || true
+              git merge --abort 2>/dev/null || true
+              git fetch origin data
+              git merge -X ours FETCH_HEAD --no-edit && git push origin HEAD:data
+            }
+          }
+
+          ok=0; bad=0; empty=0
+          for i in $(seq 1 "$ITER"); do
+            t0=$(date +%s)
+            sync_code
+            if python3 "$SCAN" --config "$CONF" --cycles 1 2>&1 | tee cycle.log; then
+              ok=$((ok+1))
+            else
+              bad=$((bad+1))
+            fi
+            if grep -qE "прематч: 0 матчей|прематч недоступен" cycle.log; then
+              empty=$((empty+1))
+            fi
+            save_data || true
+            # выдерживаем период 30 минут от начала цикла до начала следующего
+            t1=$(date +%s); d=$((t1 - t0)); [ "$d" -lt 0 ] && d=0
+            if [ "$d" -lt 1800 ] && [ "$i" -lt "$ITER" ]; then sleep $((1800 - d)); fi
+          done
+          echo "прематч-циклы: успешных $ok, с ошибками $bad, с пустой линией $empty"
+          if [ "$empty" -ge "$ITER" ]; then
+            echo "::warning::прематч-линия marathonbet.ru не отдала матчей ни в одном цикле"
+          fi
