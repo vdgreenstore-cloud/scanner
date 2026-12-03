@@ -66,4 +66,11 @@ jobs:
           fi
           git push origin HEAD:data || {
             git pull --rebase origin data && git push origin HEAD:data
+          } || {
+            # hints-серия могла изменить тот же файл табло — забираем её данные,
+            # но СВОЮ (свежую) версию табло оставляем
+            git rebase --abort 2>/dev/null || true
+            git merge --abort 2>/dev/null || true
+            git fetch origin data
+            git merge -X ours FETCH_HEAD --no-edit && git push origin HEAD:data
           }
